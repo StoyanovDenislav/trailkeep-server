@@ -17,8 +17,8 @@ services:
     ports:
       # Host ports are configurable, so Trailkeep can run next to another web server (deploy/install.sh
       # picks free ones). Built-in Let's Encrypt (TRAILKEEP_DOMAIN) needs the real 80 and 443.
-      - "${TRAILKEEP_HTTP_PORT:-80}:80"
-      - "${TRAILKEEP_HTTPS_PORT:-443}:443"
+      - "${TRAILKEEP_BIND:-0.0.0.0}:${TRAILKEEP_HTTP_PORT:-80}:80"
+      - "${TRAILKEEP_BIND:-0.0.0.0}:${TRAILKEEP_HTTPS_PORT:-443}:443"
     env_file: .env
     volumes:
       - data:/data

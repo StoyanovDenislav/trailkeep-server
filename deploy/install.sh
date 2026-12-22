@@ -56,6 +56,9 @@ if [ "$first_run" = 1 ] || { [ -z "$running" ] && { in_use "${http:-80}" || in_u
   set_setting TRAILKEEP_HTTP_PORT "$http"
   set_setting TRAILKEEP_HTTPS_PORT "$https"
 fi
+if [ "$(setting TRAILKEEP_BEHIND_PROXY)" = 1 ] && [ "$(setting TRAILKEEP_BIND)" != 127.0.0.1 ]; then
+  set_setting TRAILKEEP_BIND 127.0.0.1 # behind a proxy on this machine: don't expose the port to the network
+fi
 
 # Public address for invite links and phone setup: the domain, or this machine's LAN address
 if [ -z "$domain" ] && [ -z "$(setting TRAILKEEP_PUBLIC_URL)" ]; then
@@ -76,7 +79,13 @@ done
 curl -fsS "http://127.0.0.1:$http/healthz" >/dev/null 2>&1 || die "Trailkeep didn't start. See: docker compose logs trailkeep"
 
 url=$(setting TRAILKEEP_PUBLIC_URL); [ -n "$domain" ] && [ "$http" = 80 ] && url="https://$domain"
-say "Trailkeep is running: $url"
+if [ "$(setting TRAILKEEP_BIND)" = 127.0.0.1 ]; then
+  say "Trailkeep is running on 127.0.0.1:$http (only reachable through your web server)"
+  case "$url" in https://*) say "Public address: $url" ;;
+    *) say "Set TRAILKEEP_PUBLIC_URL in .env to your https:// address, then run this script again." ;; esac
+else
+  say "Trailkeep is running: $url"
+fi
 link=$( (docker compose logs trailkeep 2>/dev/null || true) | { grep -oE 'https?://[^ ]+/setup/[0-9a-f]+' || true; } | tail -1)
 if [ -n "$link" ]; then
   say "First run: create the admin account here (works once):"
