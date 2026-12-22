@@ -3,3 +3,4 @@ dev.db*
 dev.key
 dev-password
 dev-certs/
+.env

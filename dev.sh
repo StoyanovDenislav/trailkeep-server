@@ -12,17 +12,21 @@ cd "$(dirname "$0")"
 go build -o trailkeep .
 IP=$(ipconfig getifaddr en0 || echo localhost)
 
+if [ -f dev.db ]; then
+  echo "Using the existing dev.db: accounts, two-step sign-in and phones carry over."
+  echo "(To start over: rm -f dev.db* dev.key. You'll set up two-step sign-in and phones again.)"
+fi
 if [ ! -f dev.db ]; then
-  echo admin | ./trailkeep user add admin -db dev.db -name "Admin" -admin -allow-weak
-  echo test | ./trailkeep user add test -db dev.db -name "Test" -allow-weak
-  echo test | ./trailkeep user app-password test -db dev.db -label "Dev phone"
-  ./trailkeep group add family -db dev.db
-  ./trailkeep group join family test -db dev.db
+  echo admin | ./trailkeep user add admin -db dev.db -key-file dev.key -name "Admin" -admin -allow-weak
+  echo test | ./trailkeep user add test -db dev.db -key-file dev.key -name "Test" -allow-weak
+  echo test | ./trailkeep user app-password test -db dev.db -key-file dev.key -label "Dev phone"
+  ./trailkeep group add family -db dev.db -key-file dev.key
+  ./trailkeep group join family test -db dev.db -key-file dev.key
   # Fake people for ./dev-seed.sh (password "fake-person", so the seed can post as them)
   while read -r u name; do
-    openssl rand -hex 12 | ./trailkeep user add "$u" -db dev.db -name "$name" >/dev/null # web: nobody signs in as them
-    echo fake-person | ./trailkeep user app-password "$u" -db dev.db >/dev/null
-    ./trailkeep group join family "$u" -db dev.db >/dev/null
+    openssl rand -hex 12 | ./trailkeep user add "$u" -db dev.db -key-file dev.key -name "$name" >/dev/null # web: nobody signs in as them
+    echo fake-person | ./trailkeep user app-password "$u" -db dev.db -key-file dev.key >/dev/null
+    ./trailkeep group join family "$u" -db dev.db -key-file dev.key >/dev/null
   done <<'PEOPLE'
 mila Mila Petrova
 georgi Georgi Ivanov

@@ -23,6 +23,8 @@ type Server struct {
 	publicURL     string // base for invite links, e.g. https://trailkeep.example; empty: from the request
 	skip2FA       bool   // local testing only (-insecure-skip-2fa)
 	alerter       *Alerter
+	attempts      attemptLimiter
+	setup         setupState
 }
 
 const sessionCookie = "tk_session"
@@ -33,6 +35,9 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/login", s.handleLogin)
 	mux.HandleFunc("POST /api/logout", s.handleLogout)
 	mux.HandleFunc("GET /api/me", s.withSession(s.handleMe))
+	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /api/setup/{token}", s.handleSetupCheck)
+	mux.HandleFunc("POST /api/setup", s.handleSetup)
 	mux.HandleFunc("GET /api/0/last", s.withSession(s.handleLast))
 	mux.HandleFunc("GET /api/0/locations", s.withSession(s.handleLocations))
 	mux.HandleFunc("GET /api/events", s.withSession(s.handleEvents))
@@ -59,7 +64,7 @@ func (s *Server) Routes() http.Handler {
 	if s.webDir != "" {
 		mux.HandleFunc("GET /", s.handleWeb)
 	}
-	return mux
+	return securityHeaders(sameOrigin(mux))
 }
 
 // ---- phones ----
@@ -188,9 +193,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		loginError(w, http.StatusBadRequest, "Send a username and password.", nil)
 		return
 	}
+	ip := clientIP(r)
+	if s.attempts.blocked(ip, in.Username) {
+		loginError(w, http.StatusTooManyRequests, "Too many tries. Wait 15 minutes, then try again.", nil)
+		return
+	}
 	user, err := s.store.CheckPassword(in.Username, in.Password)
 	if errors.Is(err, ErrBadLogin) {
-		time.Sleep(500 * time.Millisecond) // shortcut: flat delay, not per-IP rate limiting; add a limiter before exposing to the internet
+		s.attempts.fail(ip, in.Username)
+		time.Sleep(500 * time.Millisecond)
 		loginError(w, http.StatusUnauthorized, "Wrong username or password.", nil)
 		return
 	}
@@ -218,6 +229,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		user.MustChange = false
 	}
 	if !s.skip2FA && !s.secondFactorOK(w, user, in.Code) {
+		if in.Code != "" {
+			s.attempts.fail(ip, in.Username) // a wrong code counts like a wrong password
+		}
 		return
 	}
 	token, err := s.store.NewSession(user.ID)
@@ -396,7 +410,7 @@ func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, ErrInviteGone):
 		http.Error(w, "This invite has expired or was already used. Ask for a new one.", http.StatusGone)
 		return
-	case errors.Is(err, ErrBadName), errors.Is(err, ErrShortPass), errors.Is(err, ErrNameTaken):
+	case errors.Is(err, ErrBadName), errors.Is(err, ErrShortPass), errors.Is(err, ErrNameTaken), errors.Is(err, ErrBadDisplayName):
 		msg := err.Error()
 		http.Error(w, strings.ToUpper(msg[:1])+msg[1:]+".", http.StatusBadRequest)
 		return

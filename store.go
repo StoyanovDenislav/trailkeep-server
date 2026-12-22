@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"sort"
 	"strings"
 	"time"
 
@@ -16,7 +18,10 @@ import (
 )
 
 // Store holds accounts, groups and web sessions. Locations stay in the recorder.
-type Store struct{ db *sql.DB }
+type Store struct {
+	db     *sql.DB
+	sealer *Sealer // names, group names, alert topics (locations and two-step secrets take it explicitly)
+}
 
 const schema = `
 CREATE TABLE IF NOT EXISTS users (
@@ -36,7 +41,8 @@ CREATE TABLE IF NOT EXISTS memberships (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   PRIMARY KEY (group_id, user_id)
 );
--- Locations: who/when in clear (needed to find records), everything else AES-256-GCM sealed
+-- Locations: whose and which day in clear (needed to find records), everything else, the exact
+-- time included, AES-256-GCM sealed. tst holds the UTC day number (unix time / 86400).
 CREATE TABLE IF NOT EXISTS locations (
   id INTEGER PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -45,6 +51,7 @@ CREATE TABLE IF NOT EXISTS locations (
   data BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS locations_by_owner_time ON locations (user_id, device, tst);
+-- tst is unused (0): the time is inside the sealed data
 CREATE TABLE IF NOT EXISTS last_locations (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   device TEXT NOT NULL,
@@ -90,14 +97,15 @@ type User struct {
 }
 
 var (
-	ErrNotFound   = errors.New("not found")
-	ErrBadLogin   = errors.New("wrong username or password")
-	ErrBadName    = errors.New("usernames use lowercase letters, digits, - and _ (2 to 32 characters)")
-	ErrShortPass  = errors.New("passwords need at least 10 characters")
-	sessionMaxAge = 30 * 24 * time.Hour
+	ErrNotFound       = errors.New("not found")
+	ErrBadLogin       = errors.New("wrong username or password")
+	ErrBadName        = errors.New("usernames use lowercase letters, digits, - and _ (2 to 32 characters)")
+	ErrShortPass      = errors.New("passwords need at least 10 characters")
+	ErrBadDisplayName = errors.New("names need 1 to 60 characters, without line breaks")
+	sessionMaxAge     = 30 * 24 * time.Hour
 )
 
-func OpenStore(path string) (*Store, error) {
+func OpenStore(path string, sealer *Sealer) (*Store, error) {
 	db, err := sql.Open("sqlite", path+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, err
@@ -116,7 +124,120 @@ func OpenStore(path string) (*Store, error) {
 			}
 		}
 	}
-	return &Store{db: db}, nil
+	var n int
+	db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('groups') WHERE name = 'name_sealed'`).Scan(&n)
+	if n == 0 {
+		if _, err := db.Exec(`ALTER TABLE groups ADD COLUMN name_sealed BLOB`); err != nil {
+			return nil, err
+		}
+	}
+	s := &Store{db: db, sealer: sealer}
+	if err := s.sealOldValues(); err != nil {
+		return nil, fmt.Errorf("encrypt existing names and times: %w", err)
+	}
+	return s, nil
+}
+
+// sealOldValues encrypts what databases from before this version kept in clear: display names,
+// group names, alert topics, and exact location times. Runs at every start; does nothing once done.
+func (s *Store) sealOldValues() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	type kv struct {
+		id          int64
+		user, value string
+	}
+	collect := func(q string) ([]kv, error) {
+		rows, err := tx.Query(q)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var out []kv
+		for rows.Next() {
+			var r kv
+			if err := rows.Scan(&r.id, &r.user, &r.value); err != nil {
+				return nil, err
+			}
+			out = append(out, r)
+		}
+		return out, rows.Err()
+	}
+	names, err := collect(`SELECT id, username, display_name FROM users WHERE typeof(display_name) = 'text'`)
+	if err != nil {
+		return err
+	}
+	for _, r := range names {
+		if _, err := tx.Exec(`UPDATE users SET display_name = ? WHERE id = ?`, s.sealName(r.user, r.value), r.id); err != nil {
+			return err
+		}
+	}
+	topics, err := collect(`SELECT id, username, alert_topic FROM users WHERE typeof(alert_topic) = 'text'`)
+	if err != nil {
+		return err
+	}
+	for _, r := range topics {
+		if _, err := tx.Exec(`UPDATE users SET alert_topic = ? WHERE id = ?`, s.sealer.Seal([]byte(r.value), "alert/"+r.user), r.id); err != nil {
+			return err
+		}
+	}
+	groups, err := collect(`SELECT id, '', name FROM groups WHERE name_sealed IS NULL`)
+	if err != nil {
+		return err
+	}
+	for _, r := range groups {
+		key := s.sealer.Lookup(r.value)
+		if _, err := tx.Exec(`UPDATE groups SET name = ?, name_sealed = ? WHERE id = ?`, key, s.sealer.Seal([]byte(r.value), "group/"+key), r.id); err != nil {
+			return err
+		}
+	}
+	// Exact times become day numbers (a real unix time is far above any day number)
+	if _, err := tx.Exec(`UPDATE locations SET tst = tst / 86400 WHERE tst > 10000000`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE last_locations SET tst = 0 WHERE tst != 0`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ---- sealed names ----
+
+func (s *Store) sealName(username, name string) []byte {
+	return s.sealer.Seal([]byte(name), "name/"+username)
+}
+
+// openName decrypts a display name; on failure (wrong key file) it falls back to the username.
+func (s *Store) openName(username string, blob []byte) string {
+	plain, err := s.sealer.Open(blob, "name/"+username)
+	if err != nil {
+		log.Printf("display name of %s: %v (wrong key file?)", username, err)
+		return username
+	}
+	return string(plain)
+}
+
+func (s *Store) openGroupName(key string, blob []byte) string {
+	plain, err := s.sealer.Open(blob, "group/"+key)
+	if err != nil {
+		log.Printf("group name: %v (wrong key file?)", err)
+		return "?"
+	}
+	return string(plain)
+}
+
+// scanUser reads id, username, sealed display name, is_admin (+ extra columns) into a User.
+func (s *Store) scanUser(scan func(...any) error, extra ...any) (*User, error) {
+	var u User
+	var name []byte
+	if err := scan(append([]any{&u.ID, &u.Username, &name, &u.IsAdmin}, extra...)...); err != nil {
+		return nil, err
+	}
+	u.DisplayName = s.openName(u.Username, name)
+	return &u, nil
 }
 
 // Usernames end up in recorder topics (owntracks/<user>/<device>) and file paths: keep them plain.
@@ -156,13 +277,23 @@ func (s *Store) addUser(username, displayName, password string, admin, allowWeak
 	if displayName == "" {
 		displayName = username
 	}
+	displayName, ok := cleanName(displayName)
+	if !ok {
+		return nil, ErrBadDisplayName
+	}
 	res, err := s.db.Exec(`INSERT INTO users (username, display_name, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?, ?)`,
-		username, displayName, string(hash), admin, time.Now().Unix())
+		username, s.sealName(username, displayName), string(hash), admin, time.Now().Unix())
 	if err != nil {
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
 	return &User{ID: id, Username: username, DisplayName: displayName, IsAdmin: admin}, nil
+}
+
+func (s *Store) UserCount() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n)
+	return n, err
 }
 
 func (s *Store) SetPassword(username, password string) error {
@@ -196,10 +327,10 @@ func (s *Store) SetTemporaryPassword(username, password string) error {
 var dummyHash, _ = bcrypt.GenerateFromPassword([]byte("trailkeep-timing-equaliser"), bcrypt.DefaultCost)
 
 func (s *Store) CheckPassword(username, password string) (*User, error) {
-	var u User
 	var hash string
-	err := s.db.QueryRow(`SELECT id, username, display_name, is_admin, must_change_password, password_hash FROM users WHERE username = ?`,
-		strings.ToLower(username)).Scan(&u.ID, &u.Username, &u.DisplayName, &u.IsAdmin, &u.MustChange, &hash)
+	var mustChange bool
+	u, err := s.scanUser(s.db.QueryRow(`SELECT id, username, display_name, is_admin, must_change_password, password_hash FROM users WHERE username = ?`,
+		strings.ToLower(username)).Scan, &mustChange, &hash)
 	if errors.Is(err, sql.ErrNoRows) {
 		bcrypt.CompareHashAndPassword(dummyHash, []byte(password))
 		return nil, ErrBadLogin
@@ -210,11 +341,12 @@ func (s *Store) CheckPassword(username, password string) (*User, error) {
 	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
 		return nil, ErrBadLogin
 	}
-	return &u, nil
+	u.MustChange = mustChange
+	return u, nil
 }
 
 func (s *Store) AddGroup(name string) error {
-	_, err := s.db.Exec(`INSERT INTO groups (name) VALUES (?)`, strings.TrimSpace(name))
+	_, err := s.CreateGroup(name)
 	return err
 }
 
@@ -231,14 +363,14 @@ func (s *Store) Join(group, username string) error {
 		return ErrAdminNotTracked
 	}
 	res, err := s.db.Exec(`INSERT OR IGNORE INTO memberships (group_id, user_id)
-		SELECT g.id, u.id FROM groups g, users u WHERE g.name = ? AND u.username = ?`, group, username)
+		SELECT g.id, u.id FROM groups g, users u WHERE g.name = ? AND u.username = ?`, s.sealer.Lookup(strings.TrimSpace(group)), username)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		var exists int
 		s.db.QueryRow(`SELECT COUNT(*) FROM memberships m JOIN groups g ON g.id = m.group_id JOIN users u ON u.id = m.user_id
-			WHERE g.name = ? AND u.username = ?`, group, username).Scan(&exists)
+			WHERE g.name = ? AND u.username = ?`, s.sealer.Lookup(strings.TrimSpace(group)), username).Scan(&exists)
 		if exists == 0 {
 			return ErrNotFound
 		}
@@ -289,13 +421,12 @@ func (s *Store) NewSession(userID int64) (string, error) {
 }
 
 func (s *Store) SessionUser(token string) (*User, error) {
-	var u User
-	err := s.db.QueryRow(`SELECT u.id, u.username, u.display_name, u.is_admin FROM sessions s JOIN users u ON u.id = s.user_id
-		WHERE s.token_hash = ? AND s.expires_at > ?`, hashToken(token), time.Now().Unix()).Scan(&u.ID, &u.Username, &u.DisplayName, &u.IsAdmin)
+	u, err := s.scanUser(s.db.QueryRow(`SELECT u.id, u.username, u.display_name, u.is_admin FROM sessions s JOIN users u ON u.id = s.user_id
+		WHERE s.token_hash = ? AND s.expires_at > ?`, hashToken(token), time.Now().Unix()).Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
-	return &u, err
+	return u, err
 }
 
 func (s *Store) DeleteSession(token string) error {
@@ -309,7 +440,7 @@ type Group struct {
 }
 
 func (s *Store) Groups(userID int64) ([]Group, error) {
-	rows, err := s.db.Query(`SELECT g.id, g.name FROM groups g JOIN memberships m ON m.group_id = g.id
+	rows, err := s.db.Query(`SELECT g.id, g.name, g.name_sealed FROM groups g JOIN memberships m ON m.group_id = g.id
 		WHERE m.user_id = ? ORDER BY g.id`, userID)
 	if err != nil {
 		return nil, err
@@ -318,9 +449,12 @@ func (s *Store) Groups(userID int64) ([]Group, error) {
 	out := []Group{}
 	for rows.Next() {
 		var g Group
-		if err := rows.Scan(&g.ID, &g.Name); err != nil {
+		var key string
+		var blob []byte
+		if err := rows.Scan(&g.ID, &key, &blob); err != nil {
 			return nil, err
 		}
+		g.Name = s.openGroupName(key, blob)
 		out = append(out, g)
 	}
 	return out, rows.Err()
@@ -356,14 +490,20 @@ type InviteInfo struct {
 
 func (s *Store) Invite(code string) (*InviteInfo, error) {
 	var i InviteInfo
-	err := s.db.QueryRow(`SELECT g.name, u.display_name, i.expires_at FROM invites i
+	var key, by string
+	var groupBlob, nameBlob []byte
+	err := s.db.QueryRow(`SELECT g.name, g.name_sealed, u.username, u.display_name, i.expires_at FROM invites i
 		JOIN groups g ON g.id = i.group_id JOIN users u ON u.id = i.created_by
 		WHERE i.code_hash = ? AND i.used_at IS NULL AND i.expires_at > ?`, hashToken(code), time.Now().Unix()).
-		Scan(&i.Group, &i.InvitedBy, &i.ExpiresAt)
+		Scan(&key, &groupBlob, &by, &nameBlob, &i.ExpiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrInviteGone
 	}
-	return &i, err
+	if err != nil {
+		return nil, err
+	}
+	i.Group, i.InvitedBy = s.openGroupName(key, groupBlob), s.openName(by, nameBlob)
+	return &i, nil
 }
 
 // AcceptInvite creates the account and joins the group in one transaction; a code works once.
@@ -378,14 +518,17 @@ func (s *Store) JoinWithInvite(code string, user *User) (*Group, error) {
 	}
 	defer tx.Rollback()
 	var g Group
-	err = tx.QueryRow(`SELECT g.id, g.name FROM invites i JOIN groups g ON g.id = i.group_id
-		WHERE i.code_hash = ? AND i.used_at IS NULL AND i.expires_at > ?`, hashToken(code), time.Now().Unix()).Scan(&g.ID, &g.Name)
+	var key string
+	var blob []byte
+	err = tx.QueryRow(`SELECT g.id, g.name, g.name_sealed FROM invites i JOIN groups g ON g.id = i.group_id
+		WHERE i.code_hash = ? AND i.used_at IS NULL AND i.expires_at > ?`, hashToken(code), time.Now().Unix()).Scan(&g.ID, &key, &blob)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrInviteGone
 	}
 	if err != nil {
 		return nil, err
 	}
+	g.Name = s.openGroupName(key, blob)
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO memberships (group_id, user_id) VALUES (?, ?)`, g.ID, user.ID); err != nil {
 		return nil, err
 	}
@@ -415,6 +558,10 @@ func (s *Store) AcceptInvite(code, username, displayName, password string) (*Use
 	if displayName = strings.TrimSpace(displayName); displayName == "" {
 		displayName = username
 	}
+	displayName, ok := cleanName(displayName)
+	if !ok {
+		return nil, ErrBadDisplayName
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
@@ -435,7 +582,7 @@ func (s *Store) AcceptInvite(code, username, displayName, password string) (*Use
 		return nil, ErrNameTaken
 	}
 	res, err := tx.Exec(`INSERT INTO users (username, display_name, password_hash, is_admin, created_at) VALUES (?, ?, ?, 0, ?)`,
-		username, displayName, string(hash), time.Now().Unix())
+		username, s.sealName(username, displayName), string(hash), time.Now().Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -470,15 +617,31 @@ func (s *Store) AddLocation(sealer *Sealer, user *User, device string, tst int64
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`INSERT INTO locations (user_id, device, tst, data) VALUES (?, ?, ?, ?)`, user.ID, device, tst, sealed); err != nil {
+	if _, err := tx.Exec(`INSERT INTO locations (user_id, device, tst, data) VALUES (?, ?, ?, ?)`, user.ID, device, tst/86400, sealed); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO last_locations (user_id, device, tst, data) VALUES (?, ?, ?, ?)
-		ON CONFLICT (user_id, device) DO UPDATE SET tst = excluded.tst, data = excluded.data WHERE excluded.tst >= last_locations.tst`,
-		user.ID, device, tst, sealed); err != nil {
+	// Latest wins: the stored latest's time is sealed, so open it to compare
+	var prev []byte
+	err = tx.QueryRow(`SELECT data FROM last_locations WHERE user_id = ? AND device = ?`, user.ID, device).Scan(&prev)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return err
+	default:
+		if old, err := openLocation(sealer, user.Username, device, prev); err == nil && int64(num(old["tst"])) > tst {
+			return tx.Commit() // an older fix arriving late: history only
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO last_locations (user_id, device, tst, data) VALUES (?, ?, 0, ?)
+		ON CONFLICT (user_id, device) DO UPDATE SET data = excluded.data`, user.ID, device, sealed); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func num(v any) float64 {
+	f, _ := v.(float64)
+	return f
 }
 
 // LastLocations returns the latest location of every device of the given users, decrypted, in the
@@ -500,8 +663,8 @@ func (s *Store) LastLocations(sealer *Sealer, usernames []string) ([]map[string]
 	defer rows.Close()
 	out := []map[string]any{}
 	for rows.Next() {
-		var username, name, device string
-		var blob []byte
+		var username, device string
+		var name, blob []byte
 		if err := rows.Scan(&username, &name, &device, &blob); err != nil {
 			return nil, err
 		}
@@ -509,7 +672,7 @@ func (s *Store) LastLocations(sealer *Sealer, usernames []string) ([]map[string]
 		if err != nil {
 			return nil, err
 		}
-		loc["name"] = name
+		loc["name"] = s.openName(username, name)
 		out = append(out, loc)
 	}
 	return out, rows.Err()
@@ -518,7 +681,7 @@ func (s *Store) LastLocations(sealer *Sealer, usernames []string) ([]map[string]
 // History returns one device's locations with from <= tst <= to, oldest first.
 func (s *Store) History(sealer *Sealer, username, device string, from, to int64) ([]map[string]any, error) {
 	rows, err := s.db.Query(`SELECT l.data FROM locations l JOIN users u ON u.id = l.user_id
-		WHERE u.username = ? AND l.device = ? AND l.tst BETWEEN ? AND ? ORDER BY l.tst`, username, device, from, to)
+		WHERE u.username = ? AND l.device = ? AND l.tst BETWEEN ? AND ?`, username, device, from/86400, to/86400)
 	if err != nil {
 		return nil, err
 	}
@@ -533,8 +696,11 @@ func (s *Store) History(sealer *Sealer, username, device string, from, to int64)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, loc)
+		if t := int64(num(loc["tst"])); t >= from && t <= to {
+			out = append(out, loc)
+		}
 	}
+	sort.SliceStable(out, func(i, j int) bool { return num(out[i]["tst"]) < num(out[j]["tst"]) })
 	return out, rows.Err()
 }
 
@@ -562,8 +728,7 @@ type AdminUser struct {
 }
 
 func (s *Store) AllUsers() ([]AdminUser, error) {
-	rows, err := s.db.Query(`SELECT u.id, u.username, u.display_name, u.is_admin, (SELECT MAX(tst) FROM last_locations WHERE user_id = u.id)
-		FROM users u ORDER BY u.is_admin DESC, u.display_name`)
+	rows, err := s.db.Query(`SELECT u.id, u.username, u.display_name, u.is_admin FROM users u`)
 	if err != nil {
 		return nil, err
 	}
@@ -573,18 +738,31 @@ func (s *Store) AllUsers() ([]AdminUser, error) {
 	}
 	var list []row
 	for rows.Next() {
-		var r row
-		var last sql.NullInt64
-		if err := rows.Scan(&r.id, &r.u.Username, &r.u.Name, &r.u.Admin, &last); err != nil {
+		u, err := s.scanUser(rows.Scan)
+		if err != nil {
 			rows.Close()
 			return nil, err
 		}
-		if last.Valid {
-			r.u.LastSeen = &last.Int64
-		}
-		list = append(list, r)
+		list = append(list, row{id: u.ID, u: AdminUser{Username: u.Username, Name: u.DisplayName, Admin: u.IsAdmin}})
 	}
 	rows.Close()
+	sort.SliceStable(list, func(i, j int) bool {
+		if list[i].u.Admin != list[j].u.Admin {
+			return list[i].u.Admin
+		}
+		return strings.ToLower(list[i].u.Name) < strings.ToLower(list[j].u.Name)
+	})
+	if s.sealer != nil {
+		for i := range list {
+			if last, err := s.LastLocations(s.sealer, []string{list[i].u.Username}); err == nil {
+				for _, l := range last {
+					if t := int64(num(l["tst"])); list[i].u.LastSeen == nil || t > *list[i].u.LastSeen {
+						list[i].u.LastSeen = &t
+					}
+				}
+			}
+		}
+	}
 	out := make([]AdminUser, 0, len(list))
 	for _, r := range list {
 		g, err := s.Groups(r.id)
@@ -621,9 +799,9 @@ type Member struct {
 }
 
 func (s *Store) AllGroups() ([]GroupWithMembers, error) {
-	rows, err := s.db.Query(`SELECT g.id, g.name, u.username, u.display_name FROM groups g
+	rows, err := s.db.Query(`SELECT g.id, g.name, g.name_sealed, u.username, u.display_name FROM groups g
 		LEFT JOIN memberships m ON m.group_id = g.id LEFT JOIN users u ON u.id = m.user_id
-		ORDER BY g.name, u.display_name`)
+		ORDER BY g.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -631,28 +809,40 @@ func (s *Store) AllGroups() ([]GroupWithMembers, error) {
 	out := []GroupWithMembers{}
 	for rows.Next() {
 		var id int64
-		var name string
-		var un, dn sql.NullString
-		if err := rows.Scan(&id, &name, &un, &dn); err != nil {
+		var key string
+		var groupBlob, nameBlob []byte
+		var un sql.NullString
+		if err := rows.Scan(&id, &key, &groupBlob, &un, &nameBlob); err != nil {
 			return nil, err
 		}
 		if len(out) == 0 || out[len(out)-1].ID != id {
-			out = append(out, GroupWithMembers{ID: id, Name: name, Members: []Member{}})
+			out = append(out, GroupWithMembers{ID: id, Name: s.openGroupName(key, groupBlob), Members: []Member{}})
 		}
 		if un.Valid {
 			g := &out[len(out)-1]
-			g.Members = append(g.Members, Member{Username: un.String, Name: dn.String})
+			g.Members = append(g.Members, Member{Username: un.String, Name: s.openName(un.String, nameBlob)})
 		}
 	}
+	sortGroups(out)
 	return out, rows.Err()
 }
 
-func (s *Store) CreateGroup(name string) (*Group, error) {
-	name = strings.TrimSpace(name)
-	if name == "" || len(name) > 60 {
-		return nil, errors.New("group names need 1 to 60 characters")
+// sortGroups orders groups and their members by name (names are sealed, so the database can't).
+func sortGroups(gs []GroupWithMembers) {
+	lower := strings.ToLower
+	sort.SliceStable(gs, func(i, j int) bool { return lower(gs[i].Name) < lower(gs[j].Name) })
+	for _, g := range gs {
+		sort.SliceStable(g.Members, func(i, j int) bool { return lower(g.Members[i].Name) < lower(g.Members[j].Name) })
 	}
-	res, err := s.db.Exec(`INSERT INTO groups (name) VALUES (?)`, name)
+}
+
+func (s *Store) CreateGroup(name string) (*Group, error) {
+	name, ok := cleanName(name)
+	if !ok {
+		return nil, errors.New("group names need 1 to 60 characters, without line breaks")
+	}
+	key := s.sealer.Lookup(name)
+	res, err := s.db.Exec(`INSERT INTO groups (name, name_sealed) VALUES (?, ?)`, key, s.sealer.Seal([]byte(name), "group/"+key))
 	if err != nil {
 		return nil, errors.New("a group with that name already exists")
 	}
@@ -672,12 +862,16 @@ func (s *Store) DeleteGroup(id int64) error {
 }
 
 func (s *Store) groupName(id int64) (string, error) {
-	var name string
-	err := s.db.QueryRow(`SELECT name FROM groups WHERE id = ?`, id).Scan(&name)
+	var key string
+	var blob []byte
+	err := s.db.QueryRow(`SELECT name, name_sealed FROM groups WHERE id = ?`, id).Scan(&key, &blob)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrNotFound
 	}
-	return name, err
+	if err != nil {
+		return "", err
+	}
+	return s.openGroupName(key, blob), nil
 }
 
 func (s *Store) AddMember(groupID int64, username string) error {
@@ -715,10 +909,10 @@ func (s *Store) NewInviteAsAdmin(groupID, adminID int64) (string, time.Time, err
 
 // MyGroups: the groups this person is in, each with its members (people only, never admins).
 func (s *Store) MyGroups(userID int64) ([]GroupWithMembers, error) {
-	rows, err := s.db.Query(`SELECT g.id, g.name, u.username, u.display_name FROM groups g
+	rows, err := s.db.Query(`SELECT g.id, g.name, g.name_sealed, u.username, u.display_name FROM groups g
 		JOIN memberships mine ON mine.group_id = g.id AND mine.user_id = ?
 		JOIN memberships m ON m.group_id = g.id JOIN users u ON u.id = m.user_id AND u.is_admin = 0
-		ORDER BY g.name, u.display_name`, userID)
+		ORDER BY g.id`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -726,16 +920,18 @@ func (s *Store) MyGroups(userID int64) ([]GroupWithMembers, error) {
 	out := []GroupWithMembers{}
 	for rows.Next() {
 		var id int64
-		var name, un, dn string
-		if err := rows.Scan(&id, &name, &un, &dn); err != nil {
+		var key, un string
+		var groupBlob, nameBlob []byte
+		if err := rows.Scan(&id, &key, &groupBlob, &un, &nameBlob); err != nil {
 			return nil, err
 		}
 		if len(out) == 0 || out[len(out)-1].ID != id {
-			out = append(out, GroupWithMembers{ID: id, Name: name, Members: []Member{}})
+			out = append(out, GroupWithMembers{ID: id, Name: s.openGroupName(key, groupBlob), Members: []Member{}})
 		}
 		g := &out[len(out)-1]
-		g.Members = append(g.Members, Member{Username: un, Name: dn})
+		g.Members = append(g.Members, Member{Username: un, Name: s.openName(un, nameBlob)})
 	}
+	sortGroups(out)
 	return out, rows.Err()
 }
 
@@ -874,10 +1070,12 @@ func (s *Store) CheckAppPassword(username, password string) (*User, error) {
 	var cands []cand
 	for rows.Next() {
 		var c cand
-		if err := rows.Scan(&c.u.ID, &c.u.Username, &c.u.DisplayName, &c.u.IsAdmin, &c.id, &c.hash); err != nil {
+		u, err := s.scanUser(rows.Scan, &c.id, &c.hash)
+		if err != nil {
 			rows.Close()
 			return nil, err
 		}
+		c.u = *u
 		cands = append(cands, c)
 	}
 	rows.Close()
@@ -928,13 +1126,11 @@ func (s *Store) DeleteAppPassword(userID, id int64) error {
 }
 
 func (s *Store) UserByName(username string) (*User, error) {
-	var u User
-	err := s.db.QueryRow(`SELECT id, username, display_name, is_admin FROM users WHERE username = ?`, strings.ToLower(username)).
-		Scan(&u.ID, &u.Username, &u.DisplayName, &u.IsAdmin)
+	u, err := s.scanUser(s.db.QueryRow(`SELECT id, username, display_name, is_admin FROM users WHERE username = ?`, strings.ToLower(username)).Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
-	return &u, err
+	return u, err
 }
 
 // ---- SOS ----
@@ -959,15 +1155,20 @@ func (s *Store) SetSOS(userID int64, active bool, reason string) (bool, error) {
 
 // AlertTopic: each person's own unguessable ntfy topic for alerts about their groups.
 func (s *Store) AlertTopic(userID int64) (string, error) {
-	var topic sql.NullString
-	if err := s.db.QueryRow(`SELECT alert_topic FROM users WHERE id = ?`, userID).Scan(&topic); err != nil {
+	var username string
+	var blob []byte
+	if err := s.db.QueryRow(`SELECT username, alert_topic FROM users WHERE id = ?`, userID).Scan(&username, &blob); err != nil {
 		return "", err
 	}
-	if topic.Valid && topic.String != "" {
-		return topic.String, nil
+	if len(blob) > 0 {
+		plain, err := s.sealer.Open(blob, "alert/"+username)
+		if err != nil {
+			return "", fmt.Errorf("alert topic of %s: %w (wrong key file?)", username, err)
+		}
+		return string(plain), nil
 	}
 	t := "tk-" + randomToken(16)
-	_, err := s.db.Exec(`UPDATE users SET alert_topic = ? WHERE id = ?`, t, userID)
+	_, err := s.db.Exec(`UPDATE users SET alert_topic = ? WHERE id = ?`, s.sealer.Seal([]byte(t), "alert/"+username), userID)
 	return t, err
 }
 

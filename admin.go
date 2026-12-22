@@ -76,7 +76,7 @@ func (s *Server) adminAddUser(w http.ResponseWriter, r *http.Request, _ *User) {
 		err = s.store.SetTemporaryPassword(u.Username, in.Password) // they choose their own at first sign-in
 	}
 	switch {
-	case errors.Is(err, ErrBadName), errors.Is(err, ErrShortPass):
+	case errors.Is(err, ErrBadName), errors.Is(err, ErrShortPass), errors.Is(err, ErrBadDisplayName):
 		http.Error(w, sentence(err), http.StatusBadRequest)
 		return
 	case err != nil:

@@ -29,6 +29,8 @@ All people, places and trails below are fictional demo data.
 | Switching groups | Dark mode |
 | ![The first-visit tour](docs/screenshots/web-tour.jpg) | ![The admin panel](docs/screenshots/web-admin.png) |
 | The first-visit tour | The admin panel: people, groups, passwords |
+| ![The web app in Bulgarian](docs/screenshots/web-lang-bg.jpg) | ![The web app in Japanese](docs/screenshots/web-lang-ja.jpg) |
+| In Bulgarian | In Japanese: one of 39 languages |
 
 <p>
   <img src="docs/screenshots/web-mobile.jpg" alt="The web app on a phone, showing the Climbing group" width="300">
@@ -44,6 +46,16 @@ All people, places and trails below are fictional demo data.
 - **A dimmed dark-mode map.** In dark mode the map is darkened instead of colour-inverted, so it stays readable.
 - **One design on phone and web**: the same colours, type (Barlow) and wording.
 - **First-run tours** on Android and the web, which you can replay from the menu.
+
+### Languages
+- **39 languages on phone and web**, English included:
+  - all 24 official EU languages;
+  - Norwegian, Icelandic, Ukrainian, Russian, Serbian, Macedonian, Albanian, Bosnian, Turkish, Catalan, Galician and Basque;
+  - Chinese (Simplified), Japanese and Korean.
+- **Choosing a language:** the phone app follows Android's per-app language setting. The web app follows your browser, or a choice in the account menu.
+- **Help with translations is welcome.** They were made carefully but haven't been reviewed by native speakers yet, so some wording may sound off. If you speak one of these languages and spot something, please open an issue or a pull request.
+  - Phone app texts: `values-<language>/` in the Android repo.
+  - Web app texts: `src/locales/<language>.json` in the frontend repo, with a short style guide in `src/locales/README.md`.
 
 ### Groups and invites
 - **Groups.** One person can be in several groups, such as Family and Climbing. A switcher at the top of the map picks which group is shown. You can create and leave groups from the phone or the web.
@@ -93,7 +105,8 @@ All people, places and trails below are fictional demo data.
 
 | Area | OwnTracks recorder | Trailkeep server |
 |---|---|---|
-| Stored locations | Plain files on disk | Each record is encrypted (AES-256-GCM) and tied to its owner, so records can't be swapped between people. The key lives in a separate file. |
+| Stored locations | Plain files on disk | Each record is encrypted (AES-256-GCM) and tied to its owner, so records can't be swapped between people. That covers position, speed, battery, places and the exact time. The key lives in a separate file. |
+| Names and alerts | – | Display names, group names and each person's alert topic are encrypted too. Group names are looked up by a keyed hash, so the database can match them without holding them. |
 | Who sees whom | Anyone who can read the recorder's data | Only people who share a group. The server enforces this for live updates, history and the friend list it sends to phones. |
 | Web sign-in | Left to whatever you put in front of it | Password plus two-step sign-in with an authenticator app. Each code works once. |
 | Phone sign-in | The same password as everything else | Each phone gets its own random password, created from the web app and handed to the phone in a QR code. It can be revoked per phone. Your real password never goes on a phone. |
@@ -104,12 +117,25 @@ All people, places and trails below are fictional demo data.
 | Input | – | Positions are checked on arrival (latitude, longitude, time), and request sizes are limited. |
 | Outside services | – | No Google services. Push alerts go through your own ntfy server. The phone and the server make no other outside calls. |
 
+### What a copied database still shows
+
+Without the key file, a copy of the database shows only:
+- usernames;
+- which accounts share a group, without the group names;
+- which **day** each location was recorded, without the time or the place;
+- device names;
+- SOS start times and reasons;
+- phone labels;
+- invite records.
+
+Everything else is encrypted or hashed.
+
 ### Known gaps
 
 These are listed so nobody relies on something that isn't there yet. Above all: SOS, crash detection and fall detection have not been thoroughly tested and should not be relied on in an emergency. Exercise caution always and call your emergency services if you can.
 
-- Sign-in has a flat delay after a wrong password, but no per-address rate limiting. Add a limiter, or put the server behind one, before exposing it to the internet.
-- HTTPS is off by default for local testing. Use `-tls-cert`/`-tls-key`, or a reverse proxy, for anything real. Built-in Let's Encrypt is planned.
+- Sign-in is limited to 10 wrong tries per address, or 20 per username, every 15 minutes. The counters live in memory and reset when the server restarts.
+- Without `TRAILKEEP_DOMAIN`, the server runs plain HTTP, which is fine for trying it at home. For anything real, set a domain to get built-in Let's Encrypt HTTPS, or put it behind a reverse proxy.
 - Map tiles still load from tile.openstreetmap.org, which sees your IP address and the area you view. A self-hosted tile server is not set up yet.
 - OwnTracks payload encryption (the `encryptionKey` setting) is not supported. Encrypted messages are not stored.
 - Only HTTP is supported. The Trailkeep server doesn't speak MQTT.
@@ -144,6 +170,34 @@ Trailkeep is provided as is, without warranty of any kind. It is not medically o
 
 - **The Trailkeep Android app with a stock OwnTracks recorder** works. The Trailkeep-only extras (groups, invites, QR join) hide themselves.
 - **Stock OwnTracks apps with the Trailkeep server** work over HTTP. Use the phone's app password; `compat_test.go` checks this with real OwnTracks messages.
+
+## Running your own server (Docker)
+
+You need a computer that stays on, such as a home server, a Raspberry Pi or a small VPS, with Docker installed. For real use you also need a domain name.
+
+1. **Point a domain at it.** Create a DNS record such as `track.example.org` pointing at your server's public IP. At home, forward ports **80** and **443** on your router to the server.
+2. **Get the two files:**
+   ```sh
+   mkdir trailkeep && cd trailkeep
+   curl -LO https://raw.githubusercontent.com/StoyanovDenislav/trailkeep-server/main/docker-compose.yml
+   curl -L -o .env https://raw.githubusercontent.com/StoyanovDenislav/trailkeep-server/main/.env.example
+   ```
+3. **Edit `.env`:** set `TRAILKEEP_DOMAIN=track.example.org`. Trailkeep fetches and renews its own Let's Encrypt certificate.
+4. **Start it:** `docker compose up -d`
+5. **Create the admin account:** run `docker compose logs trailkeep`, open the one-time setup link it shows, and choose a username and password. You'll set up two-step sign-in the first time you sign in.
+6. **Add people:** in the admin panel, add people or create groups, then send invites. Everyone sets up their own phone from the web app.
+
+**Backups.** The database is copied every day to `/data/backups`, and the newest 14 are kept. The encryption key lives in its own volume (`keys`). Back up both, and **store the key somewhere other than the database backups**: without it the data can't be read, and with it anyone can read it.
+
+**Updating.**
+```sh
+docker compose pull && docker compose up -d
+```
+Your data stays in the volumes. Trailkeep updates its database by itself on start.
+
+**Already using a reverse proxy** (Caddy, nginx, Traefik)? Leave `TRAILKEEP_DOMAIN` empty and set `TRAILKEEP_BEHIND_PROXY=1` and `TRAILKEEP_PUBLIC_URL=https://…`. Then point the proxy at the container's port 80.
+
+**Without a domain**, for example to try it on your home network: leave `TRAILKEEP_DOMAIN` empty and open `http://<server-ip>`. It runs without HTTPS then, so don't expose it to the internet like that.
 
 ## Trying it locally
 

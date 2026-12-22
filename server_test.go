@@ -14,12 +14,12 @@ import (
 
 func setup(t *testing.T) (*httptest.Server, *Store) {
 	t.Helper()
-	store, err := OpenStore(filepath.Join(t.TempDir(), "t.db"))
+	sealer, err := NewSealer(make([]byte, 32))
+	must(t, err)
+	store, err := OpenStore(filepath.Join(t.TempDir(), "t.db"), sealer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealer, err := NewSealer(make([]byte, 32))
-	must(t, err)
 	users := map[string]*User{}
 	for _, u := range []string{"alice", "bob", "carol"} {
 		users[u], err = store.AddUser(u, strings.ToUpper(u[:1])+u[1:], u+"-password", false)
@@ -105,10 +105,9 @@ func TestPubUsesTheAccountNotTheClaimedUser(t *testing.T) {
 	if l := srvLast("alice"); len(l) != 1 || l[0]["tst"].(float64) != 1 {
 		t.Fatalf("alice's own location not stored under alice: %v", l)
 	}
-	var tst int64
-	store.db.QueryRow(`SELECT tst FROM last_locations l JOIN users u ON u.id = l.user_id WHERE u.username = 'carol'`).Scan(&tst)
-	if tst != 100 {
-		t.Fatalf("claiming to be carol changed carol's location (tst=%d)", tst)
+	carol, err := store.LastLocations(testSealer(t), []string{"carol"})
+	if err != nil || len(carol) != 1 || carol[0]["tst"].(float64) != 100 {
+		t.Fatalf("claiming to be carol changed carol's location: %v %v", carol, err)
 	}
 }
 
@@ -181,7 +180,7 @@ func TestWebSeesOnlyTheCircle(t *testing.T) {
 }
 
 func TestUsernameRules(t *testing.T) {
-	store, _ := OpenStore(filepath.Join(t.TempDir(), "t.db"))
+	store, _ := OpenStore(filepath.Join(t.TempDir(), "t.db"), testSealer(t))
 	for _, bad := range []string{"a", "has space", "../etc", "UPPER/x", strings.Repeat("x", 33)} {
 		if _, err := store.AddUser(bad, "", "long-enough-pass", false); err == nil {
 			t.Errorf("%q accepted", bad)
@@ -193,7 +192,7 @@ func TestUsernameRules(t *testing.T) {
 }
 
 func TestSessionsAreStoredHashed(t *testing.T) {
-	store, _ := OpenStore(filepath.Join(t.TempDir(), "t.db"))
+	store, _ := OpenStore(filepath.Join(t.TempDir(), "t.db"), testSealer(t))
 	u, err := store.AddUser("dana", "", "dana-password", false)
 	must(t, err)
 	token, err := store.NewSession(u.ID)
@@ -213,7 +212,7 @@ func TestSessionsAreStoredHashed(t *testing.T) {
 }
 
 func TestWeakPasswordsOnlyWhenAllowed(t *testing.T) {
-	store, _ := OpenStore(filepath.Join(t.TempDir(), "t.db"))
+	store, _ := OpenStore(filepath.Join(t.TempDir(), "t.db"), testSealer(t))
 	if _, err := store.AddUser("test", "", "test", false); err != ErrShortPass {
 		t.Fatalf("normal add accepted a weak password: %v", err)
 	}
@@ -430,7 +429,7 @@ func TestMembersManageTheirOwnGroups(t *testing.T) {
 }
 
 func TestTwoStepSignIn(t *testing.T) {
-	store, _ := OpenStore(filepath.Join(t.TempDir(), "t.db"))
+	store, _ := OpenStore(filepath.Join(t.TempDir(), "t.db"), testSealer(t))
 	sealer, _ := NewSealer(make([]byte, 32))
 	_, err := store.AddUser("dana", "Dana", "dana-password", false)
 	must(t, err)
@@ -597,7 +596,7 @@ func TestEachPhoneGetsItsOwnDeviceName(t *testing.T) {
 func TestRoutesWithTheWebAppEnabled(t *testing.T) {
 	dir := t.TempDir()
 	must(t, os.WriteFile(filepath.Join(dir, "index.html"), []byte("<!doctype html>app"), 0o644))
-	store, _ := OpenStore(filepath.Join(t.TempDir(), "t.db"))
+	store, _ := OpenStore(filepath.Join(t.TempDir(), "t.db"), testSealer(t))
 	sealer, _ := NewSealer(make([]byte, 32))
 	srv := httptest.NewServer((&Server{store: store, sealer: sealer, events: NewEvents(), webDir: dir}).Routes()) // panics on a route conflict
 	defer srv.Close()
@@ -677,5 +676,169 @@ func TestAdminSetPasswordMustBeChangedAtFirstSignIn(t *testing.T) {
 	// Phones are unaffected: they use their own app passwords
 	if resp, _ := pub(t, srv.URL, "alice", "alice-password", "alice"); resp.StatusCode != 200 {
 		t.Fatalf("phone: %d", resp.StatusCode)
+	}
+}
+
+func testSealer(t *testing.T) *Sealer {
+	s, err := NewSealer(make([]byte, 32))
+	must(t, err)
+	return s
+}
+
+// What a copied database shows without the key: no names, group names, topics or exact times.
+func TestNamesTopicsAndTimesAreNotInClear(t *testing.T) {
+	srv, store := setup(t)
+	if _, err := store.AlertTopic(1); err != nil {
+		t.Fatal(err)
+	}
+	var clear int
+	store.db.QueryRow(`SELECT COUNT(*) FROM users WHERE typeof(display_name) = 'text' OR typeof(alert_topic) = 'text'`).Scan(&clear)
+	if clear != 0 {
+		t.Fatalf("%d users with a display name or alert topic in clear", clear)
+	}
+	var name string
+	store.db.QueryRow(`SELECT name FROM groups`).Scan(&name)
+	if name == "family" || len(name) != 64 {
+		t.Fatalf("group name stored as %q, want a 64-hex lookup hash", name)
+	}
+	var maxDay int64
+	store.db.QueryRow(`SELECT MAX(tst) FROM locations`).Scan(&maxDay)
+	if maxDay > 10000000 {
+		t.Fatalf("exact time %d stored in clear, want a day number", maxDay)
+	}
+	// ...and everything still reads back through the server
+	c := login(t, srv.URL, "alice", "alice-password")
+	r := get(t, srv.URL+"/api/groups", c)
+	var groups []GroupWithMembers
+	json.NewDecoder(r.Body).Decode(&groups)
+	if len(groups) != 1 || groups[0].Name != "family" || groups[0].Members[0].Name != "Alice" {
+		t.Fatalf("groups read back as %+v", groups)
+	}
+}
+
+// A database from before this version: clear names, group names, topics and times get sealed at start.
+func TestOldDatabaseIsSealedOnStart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	store, _ := OpenStore(path, testSealer(t))
+	store.db.Exec(`INSERT INTO users (username, display_name, password_hash, created_at, alert_topic) VALUES ('dora', 'Dora Old', 'x', 0, 'tk-old')`)
+	store.db.Exec(`INSERT INTO groups (name) VALUES ('Hikers')`)
+	store.db.Exec(`INSERT INTO memberships (group_id, user_id) SELECT g.id, u.id FROM groups g, users u`)
+	store.db.Exec(`INSERT INTO locations (user_id, device, tst, data) VALUES (1, 'phone', 1800000000, x'00')`)
+	store.db.Close()
+
+	store, err := OpenStore(path, testSealer(t))
+	must(t, err)
+	u, err := store.UserByName("dora")
+	if err != nil || u.DisplayName != "Dora Old" {
+		t.Fatalf("display name after sealing: %v %v", u, err)
+	}
+	if topic, _ := store.AlertTopic(u.ID); topic != "tk-old" {
+		t.Fatalf("alert topic after sealing: %q", topic)
+	}
+	if gs, _ := store.MyGroups(u.ID); len(gs) != 1 || gs[0].Name != "Hikers" {
+		t.Fatalf("group after sealing: %+v", gs)
+	}
+	must(t, store.Join("Hikers", "dora")) // found by name through the lookup hash
+	var day int64
+	store.db.QueryRow(`SELECT tst FROM locations`).Scan(&day)
+	if day != 1800000000/86400 {
+		t.Fatalf("time not turned into a day: %d", day)
+	}
+}
+
+// Deleting an account from the admin panel signs its phones out for good and removes its data.
+func TestDeletingAnAccountRevokesItsPhones(t *testing.T) {
+	srv, store := setup(t)
+	if r, _ := pub(t, srv.URL, "bob", "bob-password", "bob"); r.StatusCode != 200 {
+		t.Fatalf("bob's phone before: %d", r.StatusCode)
+	}
+	bobWeb := login(t, srv.URL, "bob", "bob-password")
+	ac := login(t, srv.URL, "admin", "admin")
+	req, _ := http.NewRequest("DELETE", srv.URL+"/api/admin/users/bob", nil)
+	req.AddCookie(ac)
+	resp, err := http.DefaultClient.Do(req)
+	must(t, err)
+	if resp.StatusCode/100 != 2 {
+		t.Fatalf("delete: %d", resp.StatusCode)
+	}
+	if r, _ := pub(t, srv.URL, "bob", "bob-password", "bob"); r.StatusCode != 401 {
+		t.Fatalf("bob's phone after deletion: %d, want 401", r.StatusCode)
+	}
+	if r := get(t, srv.URL+"/api/me", bobWeb); r.StatusCode != 401 {
+		t.Fatalf("bob's web session after deletion: %d, want 401", r.StatusCode)
+	}
+	for _, table := range []string{"app_passwords", "sessions", "locations", "last_locations", "memberships"} {
+		var n int
+		store.db.QueryRow(`SELECT COUNT(*) FROM ` + table + ` WHERE user_id NOT IN (SELECT id FROM users)`).Scan(&n)
+		if n != 0 {
+			t.Errorf("%d rows of the deleted account left in %s", n, table)
+		}
+	}
+	// alice no longer gets bob in her friend list
+	if _, friends := pub(t, srv.URL, "alice", "alice-password", "alice"); len(friends) != 0 {
+		for _, f := range friends {
+			if strings.Contains(fmt.Sprint(f["topic"]), "/bob/") {
+				t.Fatalf("alice still sees bob: %v", f)
+			}
+		}
+	}
+}
+
+func TestSecurityHeadersAndOrigin(t *testing.T) {
+	srv, _ := setup(t)
+	r := get(t, srv.URL+"/api/me", nil)
+	for _, h := range []string{"Content-Security-Policy", "X-Content-Type-Options", "X-Frame-Options", "Referrer-Policy"} {
+		if r.Header.Get(h) == "" {
+			t.Errorf("missing %s", h)
+		}
+	}
+	req, _ := http.NewRequest("POST", srv.URL+"/api/login", strings.NewReader(`{"username":"alice","password":"alice-password"}`))
+	req.Header.Set("Origin", "https://evil.example")
+	resp, err := http.DefaultClient.Do(req)
+	must(t, err)
+	if resp.StatusCode != 403 {
+		t.Fatalf("cross-site sign-in: %d, want 403", resp.StatusCode)
+	}
+	req, _ = http.NewRequest("POST", srv.URL+"/api/login", strings.NewReader(`{"username":"alice","password":"alice-password"}`))
+	req.Header.Set("Origin", srv.URL)
+	if resp, _ := http.DefaultClient.Do(req); resp.StatusCode != 200 {
+		t.Fatalf("same-site sign-in: %d", resp.StatusCode)
+	}
+}
+
+func TestTooManyWrongPasswordsIsRefused(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow: each wrong password waits 0.5 s")
+	}
+	srv, _ := setup(t)
+	try := func(pw string) int {
+		r, err := http.Post(srv.URL+"/api/login", "application/json", strings.NewReader(`{"username":"alice","password":"`+pw+`"}`))
+		must(t, err)
+		r.Body.Close()
+		return r.StatusCode
+	}
+	for i := 0; i < maxFailuresPerIP; i++ {
+		if c := try("wrong-guess"); c != 401 {
+			t.Fatalf("guess %d: %d", i, c)
+		}
+	}
+	if c := try("alice-password"); c != 429 {
+		t.Fatalf("after %d wrong guesses even the right password: %d, want 429", maxFailuresPerIP, c)
+	}
+}
+
+func TestNamesAreChecked(t *testing.T) {
+	_, store := setup(t)
+	if _, err := store.AddUser("eve", "Eve\r\nX-Evil: 1", "eve-password-1", false); err == nil {
+		t.Fatal("a name with a line break was accepted")
+	}
+	if _, err := store.AddUser("eve", strings.Repeat("e", 61), "eve-password-1", false); err == nil {
+		t.Fatal("a 61-character name was accepted")
+	}
+	if _, err := store.AddUser("eve", "Ève Ünïcode 李", "eve-password-1", false); err != nil {
+		t.Fatalf("a normal international name was refused: %v", err)
+	}
+	if _, err := store.CreateGroup("Hikers\nX"); err == nil {
+		t.Fatal("a group name with a line break was accepted")
 	}
 }

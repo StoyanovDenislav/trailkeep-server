@@ -3,18 +3,25 @@ package main
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"strings"
 )
 
-// Sealer encrypts location data at rest with AES-256-GCM. The key lives in its own file, outside
-// the database, so a copied database or backup is unreadable without it. Who/when (user, device,
-// timestamp) stay in clear columns because the database needs them to find records.
-type Sealer struct{ aead cipher.AEAD }
+// Sealer encrypts data at rest with AES-256-GCM: locations, display names, group names, alert
+// topics and two-step secrets. The key lives in its own file, outside the database, so a copied
+// database or backup is unreadable without it. Usernames, device names and the day of each
+// location stay in clear because the database needs them to find records.
+type Sealer struct {
+	aead   cipher.AEAD
+	macKey []byte // for Lookup; derived from the key, never the key itself
+}
 
 // LoadOrCreateKey reads a base64 32-byte key, creating one (mode 0600) when the file is missing.
 func LoadOrCreateKey(path string) (*Sealer, error) {
@@ -48,7 +55,18 @@ func NewSealer(key []byte) (*Sealer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Sealer{aead: aead}, nil
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte("trailkeep lookup v1"))
+	return &Sealer{aead: aead, macKey: mac.Sum(nil)}, nil
+}
+
+// Lookup is a keyed hash for values the database must match exactly (group names) without
+// holding them in clear: equal inputs give equal outputs, but it can't be reversed or guessed
+// without the key file.
+func (s *Sealer) Lookup(value string) string {
+	mac := hmac.New(sha256.New, s.macKey)
+	mac.Write([]byte(value))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 // Seal returns nonce||ciphertext. owner (e.g. "alice/phone") is bound in as associated data, so a

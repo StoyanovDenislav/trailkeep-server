@@ -21,11 +21,15 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"golang.org/x/term"
 )
+
+// version is set at build time (-ldflags "-X main.version=1.2.3"); "dev" for local builds.
+var version = "dev"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -36,6 +40,8 @@ func main() {
 		serve(os.Args[2:])
 	case "user", "group":
 		admin(os.Args[1:])
+	case "healthcheck":
+		healthcheck(os.Args[2:])
 	default:
 		usage()
 	}
@@ -67,15 +73,28 @@ func serve(args []string) {
 	skip2FA := fs.Bool("insecure-skip-2fa", false, "sign in to the web without the authenticator code (local testing only)")
 	tlsCert := fs.String("tls-cert", "", "certificate file: serve HTTPS only (with -tls-key)")
 	tlsKey := fs.String("tls-key", "", "private key file for -tls-cert")
+	domain := fs.String("domain", "", "public domain name: get and renew a Let's Encrypt certificate automatically and serve HTTPS on :443 (HTTP :80 redirects). Needs ports 80 and 443 reachable from the internet")
+	certDir := fs.String("cert-dir", "certs", "where Let's Encrypt certificates are kept (with -domain)")
+	acmeEmail := fs.String("acme-email", "", "optional email for Let's Encrypt expiry notices (with -domain)")
+	backupDir := fs.String("backup-dir", "", "daily database backups go here (empty: a backups folder next to the database; \"off\" disables)")
+	backupsKeep := fs.Int("backups-keep", 14, "how many daily backups to keep")
+	behindProxy := fs.Bool("behind-proxy", false, "a reverse proxy does HTTPS: trust its X-Forwarded-For and mark cookies Secure")
 	fs.Parse(args)
-
-	store, err := OpenStore(*dbPath)
-	if err != nil {
-		log.Fatalf("open database: %v", err)
+	if err := envFlags(fs, "TRAILKEEP_"); err != nil {
+		log.Fatalf("settings: %v", err)
 	}
+	trustForwarded = *behindProxy
+	if *domain != "" && *publicURL == "" {
+		*publicURL = "https://" + *domain
+	}
+
 	sealer, err := LoadOrCreateKey(*keyFile)
 	if err != nil {
 		log.Fatalf("encryption key: %v", err)
+	}
+	store, err := OpenStore(*dbPath, sealer)
+	if err != nil {
+		log.Fatalf("open database: %v", err)
 	}
 	useTLS := *tlsCert != "" || *tlsKey != ""
 	if useTLS && (*tlsCert == "" || *tlsKey == "") {
@@ -86,7 +105,7 @@ func serve(args []string) {
 		sealer:        sealer,
 		events:        NewEvents(),
 		webDir:        *web,
-		secureCookies: *secure || useTLS,
+		secureCookies: *secure || useTLS || *domain != "" || *behindProxy,
 		publicURL:     *publicURL,
 		skip2FA:       *skip2FA,
 		alerter:       &Alerter{ntfyURL: *ntfyURL, ntfyToken: *ntfyToken, webURL: *publicURL, client: &http.Client{Timeout: 10 * time.Second}},
@@ -94,9 +113,28 @@ func serve(args []string) {
 	if *skip2FA {
 		log.Print("WARNING: two-step sign-in is OFF (-insecure-skip-2fa). Local testing only.")
 	}
+	if n, err := store.UserCount(); err == nil && n == 0 {
+		s.setup.token = randomToken(16)
+		base := strings.TrimRight(*publicURL, "/")
+		if base == "" {
+			base = "http://localhost" + *listen
+		}
+		log.Printf("FIRST RUN: no accounts yet. Create the admin account here (works once):\n\n    %s/setup/%s\n", base, s.setup.token)
+	}
+	if *backupDir != "off" {
+		dir := *backupDir
+		if dir == "" {
+			dir = filepath.Join(filepath.Dir(*dbPath), "backups")
+		}
+		go runBackups(store, dir, *backupsKeep)
+	}
 	handler := s.Routes()
-	if useTLS {
+	if useTLS || *domain != "" {
 		handler = hsts(handler)
+	}
+	if *domain != "" {
+		serveAutocert(handler, *domain, *certDir, *acmeEmail)
+		return
 	}
 	srv := &http.Server{
 		Addr:              *listen,
@@ -108,7 +146,7 @@ func serve(args []string) {
 		log.Printf("Trailkeep server on https://%s", *listen)
 		log.Fatal(srv.ListenAndServeTLS(*tlsCert, *tlsKey))
 	}
-	log.Printf("Trailkeep server on http://%s (no HTTPS: local testing only)", *listen)
+	log.Printf("Trailkeep %s on http://%s (no HTTPS: local testing only)", version, *listen)
 	log.Fatal(srv.ListenAndServe())
 }
 
@@ -130,6 +168,7 @@ func admin(args []string) {
 	isAdmin := fs.Bool("admin", false, "can manage groups and invites")
 	allowWeak := fs.Bool("allow-weak", false, "accept a short password (local testing only)")
 	label := fs.String("label", "Phone", "name of the phone, for app passwords")
+	keyFile := fs.String("key-file", "trailkeep.key", "the server's encryption key file")
 	// flags may come after the positional arguments: split them out
 	var pos []string
 	rest := args[2:]
@@ -141,7 +180,17 @@ func admin(args []string) {
 			rest = rest[1:]
 		}
 	}
-	store, err := OpenStore(*dbPath)
+	// Names are stored encrypted, so the CLI needs the same key file as the server
+	if _, err := os.Stat(*keyFile); err != nil {
+		if _, dbErr := os.Stat(*dbPath); dbErr == nil {
+			log.Fatalf("key file %s not found. Pass the server's key with -key-file: without it, names can't be stored or read.", *keyFile)
+		}
+	}
+	sealer, err := LoadOrCreateKey(*keyFile)
+	if err != nil {
+		log.Fatalf("key file: %v", err)
+	}
+	store, err := OpenStore(*dbPath, sealer)
 	if err != nil {
 		log.Fatalf("open database: %v", err)
 	}
