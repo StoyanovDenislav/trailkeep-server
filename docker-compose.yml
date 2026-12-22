@@ -7,14 +7,18 @@
 #
 # Back up BOTH volumes, and keep the "keys" volume somewhere other than the "data" backups:
 # the key decrypts the database. Without it the data is unreadable, with it anyone can read it.
+name: trailkeep # its own Docker project: never touches other containers on the machine
+
 services:
   trailkeep:
     image: ghcr.io/stoyanovdenislav/trailkeep:${TRAILKEEP_VERSION:-latest}
     build: .
     restart: unless-stopped
     ports:
-      - "80:80"
-      - "443:443"
+      # Host ports are configurable, so Trailkeep can run next to another web server (deploy/install.sh
+      # picks free ones). Built-in Let's Encrypt (TRAILKEEP_DOMAIN) needs the real 80 and 443.
+      - "${TRAILKEEP_HTTP_PORT:-80}:80"
+      - "${TRAILKEEP_HTTPS_PORT:-443}:443"
     env_file: .env
     volumes:
       - data:/data

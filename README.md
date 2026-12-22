@@ -173,6 +173,23 @@ Trailkeep is provided as is, without warranty of any kind. It is not medically o
 
 ## Running your own server (Docker)
 
+**Quickest way, including next to an existing web server:**
+```sh
+mkdir -p ~/trailkeep && cd ~/trailkeep
+curl -fsSLO https://raw.githubusercontent.com/StoyanovDenislav/trailkeep-server/main/deploy/install.sh
+bash install.sh
+```
+
+What the script does:
+- It checks Docker and fetches `docker-compose.yml` and a `.env`.
+- It **picks free ports** if 80 and 443 are already taken, for example by nginx, starting from 8080.
+- It starts Trailkeep and prints the address and the one-time setup link.
+- It only touches its own folder and its own Docker project (`trailkeep`), never your web server or other containers.
+- Run it again to update.
+
+Without a domain it serves plain HTTP on your network, which is good for trying it out. For use from outside, read on.
+
+
 You need a computer that stays on, such as a home server, a Raspberry Pi or a small VPS, with Docker installed. For real use you also need a domain name.
 
 1. **Point a domain at it.** Create a DNS record such as `track.example.org` pointing at your server's public IP. At home, forward ports **80** and **443** on your router to the server.
