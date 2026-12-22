@@ -25,6 +25,8 @@ type Server struct {
 	alerter       *Alerter
 	attempts      attemptLimiter
 	setup         setupState
+	testSOS       testSOS
+	sosStreams    sosStreams
 }
 
 const sessionCookie = "tk_session"
@@ -41,6 +43,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/0/last", s.withSession(s.handleLast))
 	mux.HandleFunc("GET /api/0/locations", s.withSession(s.handleLocations))
 	mux.HandleFunc("GET /api/events", s.withSession(s.handleEvents))
+	mux.HandleFunc("GET /api/sos/stream", s.withSession(s.handleSOSStream))
 	mux.HandleFunc("POST /api/invites", s.withSession(s.handleNewInvite))
 	mux.HandleFunc("GET /api/invites/{code}", s.handleInviteInfo)
 	mux.HandleFunc("POST /api/invites/{code}/accept", s.handleAcceptInvite)
@@ -64,7 +67,7 @@ func (s *Server) Routes() http.Handler {
 	if s.webDir != "" {
 		mux.HandleFunc("GET /", s.handleWeb)
 	}
-	return securityHeaders(sameOrigin(mux))
+	return securityHeaders(sameOrigin(mux, s.publicURL))
 }
 
 // ---- phones ----
@@ -147,11 +150,13 @@ func (s *Server) handlePub(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, []any{}) // the location was saved; friends can wait for the next update
 		return
 	}
-	writeJSON(w, friendsPayload(last, toSet(circle)))
+	out := friendsPayload(last, toSet(circle))
+	s.markTestSOS(out, user.Username)
+	writeJSON(w, out)
 }
 
 // Fields a phone needs to draw a friend; anything else in a stored message stays private.
-var friendFields = []string{"tid", "lat", "lon", "tst", "acc", "alt", "vel", "cog", "batt", "bs", "act", "inregions", "conn", "m", "sos"}
+var friendFields = []string{"tid", "lat", "lon", "tst", "acc", "alt", "vel", "cog", "batt", "bs", "act", "inregions", "conn", "m", "sos", "sosReason"}
 
 func friendsPayload(last []map[string]any, circle map[string]bool) []map[string]any {
 	out := []map[string]any{}

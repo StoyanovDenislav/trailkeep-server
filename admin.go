@@ -22,6 +22,7 @@ func (s *Server) adminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/groups/{id}/members", s.withAdmin(s.adminAddMember))
 	mux.HandleFunc("DELETE /api/admin/groups/{id}/members/{username}", s.withAdmin(s.adminRemoveMember))
 	mux.HandleFunc("POST /api/admin/groups/{id}/invites", s.withAdmin(s.adminInvite))
+	mux.HandleFunc("POST /api/admin/test-sos", s.withAdmin(s.adminTestSOS))
 }
 
 func (s *Server) withAdmin(h sessionHandler) http.HandlerFunc {

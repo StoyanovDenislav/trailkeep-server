@@ -35,12 +35,20 @@ func securityHeaders(next http.Handler) http.Handler {
 
 // sameOrigin refuses state-changing browser requests sent from another site (a CSRF backstop on
 // top of SameSite cookies). Phones send no Origin header, so they are unaffected.
-func sameOrigin(next http.Handler) http.Handler {
+// The request's own Host, a proxy's X-Forwarded-Host and the configured public address all count as
+// this site, so a reverse proxy that rewrites Host doesn't lock people out.
+func sameOrigin(next http.Handler, publicURL string) http.Handler {
+	public := ""
+	if u, err := url.Parse(publicURL); err == nil {
+		public = u.Host
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 			if origin := r.Header.Get("Origin"); origin != "" {
 				u, err := url.Parse(origin)
-				if err != nil || !strings.EqualFold(u.Host, r.Host) {
+				ok := err == nil && u.Host != "" && (strings.EqualFold(u.Host, r.Host) ||
+					strings.EqualFold(u.Host, r.Header.Get("X-Forwarded-Host")) || (public != "" && strings.EqualFold(u.Host, public)))
+				if !ok {
 					http.Error(w, "Requests from other websites are not allowed.", http.StatusForbidden)
 					return
 				}

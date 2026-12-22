@@ -39,6 +39,7 @@ func (s *Server) handleSOS(user *User, msg map[string]any, device string) {
 	if !changed {
 		return // still active (or still clear): the first message already alerted
 	}
+	s.sosStreams.Notify(user.Username)
 	topics, err := s.store.AlertTopicsFor(user.ID)
 	if err != nil {
 		log.Printf("sos: topics for %s: %v", user.Username, err)

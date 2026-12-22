@@ -121,6 +121,9 @@ func NewEvents() *Events { return &Events{subs: map[chan string]map[string]bool{
 func (e *Events) Subscribe(circle map[string]bool) chan string {
 	ch := make(chan string, 8)
 	e.mu.Lock()
+	if e.subs == nil { // the zero Events works too
+		e.subs = map[chan string]map[string]bool{}
+	}
 	e.subs[ch] = circle
 	e.mu.Unlock()
 	return ch

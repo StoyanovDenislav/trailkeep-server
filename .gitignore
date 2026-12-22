@@ -4,3 +4,4 @@ dev.key
 dev-password
 dev-certs/
 .env
+backups/

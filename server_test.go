@@ -842,3 +842,31 @@ func TestNamesAreChecked(t *testing.T) {
 		t.Fatal("a group name with a line break was accepted")
 	}
 }
+
+// A dev server or reverse proxy that rewrites Host must not lock people out of signing in.
+func TestOriginCheckAcceptsProxiesAndThePublicAddress(t *testing.T) {
+	_, store := setup(t)
+	s := &Server{store: store, sealer: testSealer(t), events: NewEvents(), skip2FA: true, publicURL: "https://track.example.org"}
+	srv := httptest.NewServer(s.Routes())
+	defer srv.Close()
+	try := func(origin, fwdHost string) int {
+		req, _ := http.NewRequest("POST", srv.URL+"/api/login", strings.NewReader(`{"username":"alice","password":"alice-password"}`))
+		req.Header.Set("Origin", origin)
+		if fwdHost != "" {
+			req.Header.Set("X-Forwarded-Host", fwdHost)
+		}
+		r, err := http.DefaultClient.Do(req)
+		must(t, err)
+		r.Body.Close()
+		return r.StatusCode
+	}
+	if c := try("https://track.example.org", ""); c != 200 {
+		t.Fatalf("public address: %d", c)
+	}
+	if c := try("http://localhost:5173", "localhost:5173"); c != 200 {
+		t.Fatalf("proxy with X-Forwarded-Host: %d", c)
+	}
+	if c := try("https://evil.example", ""); c != 403 {
+		t.Fatalf("other site: %d, want 403", c)
+	}
+}
