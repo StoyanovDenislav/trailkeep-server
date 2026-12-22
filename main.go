@@ -1,0 +1,219 @@
+// Trailkeep server. Copyright (C) 2026 Denislav Stoyanov.
+//
+// This program is free software: you can redistribute it and/or modify it under the terms of the
+// GNU Affero General Public License as published by the Free Software Foundation, version 3.
+// It is distributed WITHOUT ANY WARRANTY; see the LICENSE file for details.
+
+// Trailkeep server: accounts, groups, sign-in and encrypted location storage for OwnTracks-compatible apps.
+//
+//	trailkeep serve [-listen :8080] [-db trailkeep.db] [-key-file trailkeep.key] [-web ../frontend/dist]
+//	trailkeep user add <username> [-name "Full Name"] [-admin]   (asks for the password)
+//	trailkeep user passwd <username>
+//	trailkeep group add <name>
+//	trailkeep group join <group> <username>
+package main
+
+import (
+	"bufio"
+	"crypto/tls"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"golang.org/x/term"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+	}
+	switch os.Args[1] {
+	case "serve":
+		serve(os.Args[2:])
+	case "user", "group":
+		admin(os.Args[1:])
+	default:
+		usage()
+	}
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, `usage:
+  trailkeep serve [-listen :8080] [-db trailkeep.db] [-key-file trailkeep.key] [-web dir]
+  trailkeep user add <username> [-name "Full Name"] [-admin]
+  trailkeep user passwd <username>
+  trailkeep user app-password <username> [-label "Pixel"]   (prints a random one, or reads one when piped)
+  trailkeep user reset-2fa <username>
+  trailkeep group add <name>
+  trailkeep group join <group> <username>
+every command takes -db (default trailkeep.db)`)
+	os.Exit(2)
+}
+
+func serve(args []string) {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	listen := fs.String("listen", ":8080", "address to listen on")
+	keyFile := fs.String("key-file", "trailkeep.key", "encryption key for stored locations; created if missing. Keep it off the database's disk and back it up: without it the history is unreadable")
+	dbPath := fs.String("db", "trailkeep.db", "SQLite database file")
+	web := fs.String("web", "", "built frontend to serve (frontend/dist); empty serves the API only")
+	secure := fs.Bool("secure-cookies", false, "mark cookies Secure (when HTTPS is done by a proxy in front)")
+	publicURL := fs.String("public-url", "", "address people use to reach this server, for invite links (e.g. https://trailkeep.example)")
+	ntfyURL := fs.String("ntfy-url", "", "self-hosted ntfy server for SOS push alerts, e.g. http://localhost:8090 (empty: no push)")
+	ntfyToken := fs.String("ntfy-token", "", "ntfy access token, if your ntfy server requires one")
+	skip2FA := fs.Bool("insecure-skip-2fa", false, "sign in to the web without the authenticator code (local testing only)")
+	tlsCert := fs.String("tls-cert", "", "certificate file: serve HTTPS only (with -tls-key)")
+	tlsKey := fs.String("tls-key", "", "private key file for -tls-cert")
+	fs.Parse(args)
+
+	store, err := OpenStore(*dbPath)
+	if err != nil {
+		log.Fatalf("open database: %v", err)
+	}
+	sealer, err := LoadOrCreateKey(*keyFile)
+	if err != nil {
+		log.Fatalf("encryption key: %v", err)
+	}
+	useTLS := *tlsCert != "" || *tlsKey != ""
+	if useTLS && (*tlsCert == "" || *tlsKey == "") {
+		log.Fatal("-tls-cert and -tls-key go together")
+	}
+	s := &Server{
+		store:         store,
+		sealer:        sealer,
+		events:        NewEvents(),
+		webDir:        *web,
+		secureCookies: *secure || useTLS,
+		publicURL:     *publicURL,
+		skip2FA:       *skip2FA,
+		alerter:       &Alerter{ntfyURL: *ntfyURL, ntfyToken: *ntfyToken, webURL: *publicURL, client: &http.Client{Timeout: 10 * time.Second}},
+	}
+	if *skip2FA {
+		log.Print("WARNING: two-step sign-in is OFF (-insecure-skip-2fa). Local testing only.")
+	}
+	handler := s.Routes()
+	if useTLS {
+		handler = hsts(handler)
+	}
+	srv := &http.Server{
+		Addr:              *listen,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12},
+	}
+	if useTLS {
+		log.Printf("Trailkeep server on https://%s", *listen)
+		log.Fatal(srv.ListenAndServeTLS(*tlsCert, *tlsKey))
+	}
+	log.Printf("Trailkeep server on http://%s (no HTTPS: local testing only)", *listen)
+	log.Fatal(srv.ListenAndServe())
+}
+
+// hsts tells browsers to use HTTPS for this host from now on.
+func hsts(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func admin(args []string) {
+	if len(args) < 3 {
+		usage()
+	}
+	fs := flag.NewFlagSet(args[0], flag.ExitOnError)
+	dbPath := fs.String("db", "trailkeep.db", "SQLite database file")
+	name := fs.String("name", "", "display name")
+	isAdmin := fs.Bool("admin", false, "can manage groups and invites")
+	allowWeak := fs.Bool("allow-weak", false, "accept a short password (local testing only)")
+	label := fs.String("label", "Phone", "name of the phone, for app passwords")
+	// flags may come after the positional arguments: split them out
+	var pos []string
+	rest := args[2:]
+	for len(rest) > 0 {
+		fs.Parse(rest)
+		rest = fs.Args()
+		if len(rest) > 0 {
+			pos = append(pos, rest[0])
+			rest = rest[1:]
+		}
+	}
+	store, err := OpenStore(*dbPath)
+	if err != nil {
+		log.Fatalf("open database: %v", err)
+	}
+	need := func(n int) {
+		if len(pos) != n {
+			usage()
+		}
+	}
+	switch args[0] + " " + args[1] {
+	case "user add":
+		need(1)
+		add := store.AddUser
+		if *allowWeak {
+			fmt.Fprintln(os.Stderr, "Warning: weak password allowed. Use this for local testing only.")
+			add = store.AddWeakUser
+		}
+		u, err := add(pos[0], *name, readPassword(), *isAdmin)
+		check(err)
+		fmt.Printf("Added %s (%s).\n", u.Username, u.DisplayName)
+	case "user passwd":
+		need(1)
+		check(store.SetPassword(pos[0], readPassword()))
+		fmt.Println("Password changed.")
+	case "user app-password":
+		need(1)
+		u, err := store.UserByName(pos[0])
+		check(err)
+		if term.IsTerminal(int(os.Stdin.Fd())) {
+			_, pw, err := store.NewAppPassword(u, *label)
+			check(err)
+			fmt.Printf("App password for %s: %s\n", u.Username, pw)
+		} else {
+			_, err := store.AddAppPassword(u, *label, readPassword())
+			check(err)
+			fmt.Printf("Added an app password for %s.\n", u.Username)
+		}
+	case "user reset-2fa":
+		need(1)
+		check(store.ResetTOTP(pos[0]))
+		fmt.Println("Two-step sign-in reset; they set it up again at their next sign-in.")
+	case "group add":
+		need(1)
+		check(store.AddGroup(pos[0]))
+		fmt.Printf("Added group %s.\n", pos[0])
+	case "group join":
+		need(2)
+		check(store.Join(pos[0], pos[1]))
+		fmt.Printf("%s is now in %s.\n", pos[1], pos[0])
+	default:
+		usage()
+	}
+}
+
+// readPassword asks twice on a terminal; reads one line when piped (for scripts).
+func readPassword() string {
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		return strings.TrimRight(line, "\r\n")
+	}
+	fmt.Fprint(os.Stderr, "Password (10+ characters): ")
+	a, _ := term.ReadPassword(int(os.Stdin.Fd()))
+	fmt.Fprint(os.Stderr, "\nAgain: ")
+	b, _ := term.ReadPassword(int(os.Stdin.Fd()))
+	fmt.Fprintln(os.Stderr)
+	if string(a) != string(b) {
+		log.Fatal("The passwords don't match.")
+	}
+	return string(a)
+}
+
+func check(err error) {
+	if err != nil {
+		log.Fatal(err)
+	}
+}
