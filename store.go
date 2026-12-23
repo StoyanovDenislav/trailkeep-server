@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -181,6 +182,16 @@ func (s *Store) sealOldValues() error {
 	}
 	for _, r := range topics {
 		if _, err := tx.Exec(`UPDATE users SET alert_topic = ? WHERE id = ?`, s.sealer.Seal([]byte(r.value), "alert/"+r.user), r.id); err != nil {
+			return err
+		}
+	}
+	steps, err := collect(`SELECT id, username, totp_last_step FROM users WHERE typeof(totp_last_step) = 'integer' AND totp_last_step != 0`)
+	if err != nil {
+		return err
+	}
+	for _, r := range steps {
+		step, _ := strconv.ParseInt(r.value, 10, 64)
+		if _, err := tx.Exec(`UPDATE users SET totp_last_step = ? WHERE id = ?`, s.sealStep(r.user, step), r.id); err != nil {
 			return err
 		}
 	}
@@ -970,10 +981,23 @@ type TOTPState struct {
 
 func (s *Store) TOTP(sealer *Sealer, user *User) (*TOTPState, error) {
 	var secret, pending []byte
+	var last any
 	var st TOTPState
 	if err := s.db.QueryRow(`SELECT totp_secret, totp_pending, totp_last_step FROM users WHERE id = ?`, user.ID).
-		Scan(&secret, &pending, &st.LastStep); err != nil {
+		Scan(&secret, &pending, &last); err != nil {
 		return nil, err
+	}
+	switch v := last.(type) {
+	case int64: // 0 (never used) or a value from before it was sealed
+		st.LastStep = v
+	case []byte:
+		plain, err := sealer.Open(v, "totpstep/"+user.Username)
+		if err != nil {
+			return nil, err
+		}
+		if st.LastStep, err = strconv.ParseInt(string(plain), 10, 64); err != nil {
+			return nil, err
+		}
 	}
 	for _, f := range []struct {
 		blob []byte
@@ -997,13 +1021,18 @@ func (s *Store) SetTOTPPending(sealer *Sealer, user *User, secret string) error 
 
 // ConfirmTOTP turns the pending secret into the real one (enrollment done).
 func (s *Store) ConfirmTOTP(user *User, step int64) error {
-	_, err := s.db.Exec(`UPDATE users SET totp_secret = totp_pending, totp_pending = NULL, totp_last_step = ? WHERE id = ?`, step, user.ID)
+	_, err := s.db.Exec(`UPDATE users SET totp_secret = totp_pending, totp_pending = NULL, totp_last_step = ? WHERE id = ?`, s.sealStep(user.Username, step), user.ID)
 	return err
 }
 
 func (s *Store) UseTOTPStep(user *User, step int64) error {
-	_, err := s.db.Exec(`UPDATE users SET totp_last_step = ? WHERE id = ?`, step, user.ID)
+	_, err := s.db.Exec(`UPDATE users SET totp_last_step = ? WHERE id = ?`, s.sealStep(user.Username, step), user.ID)
 	return err
+}
+
+// sealStep hides the last 2FA step: in plain text it reveals the time of the last sign-in.
+func (s *Store) sealStep(username string, step int64) []byte {
+	return s.sealer.Seal([]byte(strconv.FormatInt(step, 10)), "totpstep/"+username)
 }
 
 // ResetTOTP: for a lost authenticator; the person enrolls again at their next sign-in.
@@ -1151,6 +1180,30 @@ func (s *Store) SetSOS(userID int64, active bool, reason string) (bool, error) {
 	}
 	n, _ := res.RowsAffected()
 	return n == 1, nil
+}
+
+type ActiveSOS struct {
+	Reason string
+	Since  int64
+}
+
+// ActiveSOS: everyone currently in SOS, by username. The sos table, not the last message, is the truth.
+func (s *Store) ActiveSOS() (map[string]ActiveSOS, error) {
+	rows, err := s.db.Query(`SELECT u.username, o.reason, o.started_at FROM sos o JOIN users u ON u.id = o.user_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]ActiveSOS{}
+	for rows.Next() {
+		var name string
+		var a ActiveSOS
+		if err := rows.Scan(&name, &a.Reason, &a.Since); err != nil {
+			return nil, err
+		}
+		out[name] = a
+	}
+	return out, rows.Err()
 }
 
 // AlertTopic: each person's own unguessable ntfy topic for alerts about their groups.

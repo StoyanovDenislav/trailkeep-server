@@ -5,3 +5,4 @@ dev-password
 dev-certs/
 .env
 backups/
+/trailkeep-server

@@ -25,6 +25,19 @@ func (s *Server) handleLast(w http.ResponseWriter, r *http.Request, user *User) 
 		http.Error(w, "Could not load locations.", http.StatusInternalServerError)
 		return
 	}
+	sos, err := s.store.ActiveSOS()
+	if err != nil {
+		log.Printf("last: sos: %v", err)
+		http.Error(w, "Could not load locations.", http.StatusInternalServerError)
+		return
+	}
+	for _, loc := range last {
+		delete(loc, "sos")
+		delete(loc, "sosReason")
+		if a, ok := sos[fmt.Sprint(loc["username"])]; ok {
+			loc["sos"], loc["sosReason"], loc["sosSince"] = true, a.Reason, a.Since
+		}
+	}
 	writeJSON(w, last)
 }
 

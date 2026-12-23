@@ -133,8 +133,8 @@ func (s *Server) handlePub(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Could not save the location. Try again.", http.StatusInternalServerError)
 			return
 		}
+		s.handleSOS(user, msg, device) // first, so a web refresh triggered below already sees the SOS
 		s.events.Notify(user.Username)
-		s.handleSOS(user, msg, device)
 	}
 	// Other message types (cards, transitions, waypoints) are accepted and not stored yet.
 

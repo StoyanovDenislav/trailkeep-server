@@ -870,3 +870,74 @@ func TestOriginCheckAcceptsProxiesAndThePublicAddress(t *testing.T) {
 		t.Fatalf("other site: %d, want 403", c)
 	}
 }
+
+func TestTOTPStepIsSealed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "t.db")
+	store, _ := OpenStore(path, testSealer(t))
+	u, err := store.AddUser("erin", "", "erin-password", false)
+	must(t, err)
+	readBack := func(s *Store) (typ string, step int64) {
+		s.db.QueryRow(`SELECT typeof(totp_last_step) FROM users WHERE id = ?`, u.ID).Scan(&typ)
+		st, err := s.TOTP(s.sealer, u)
+		must(t, err)
+		return typ, st.LastStep
+	}
+	if typ, step := readBack(store); typ != "integer" || step != 0 {
+		t.Fatalf("fresh user: %s %d", typ, step)
+	}
+	must(t, store.UseTOTPStep(u, 59932788))
+	if typ, step := readBack(store); typ != "blob" || step != 59932788 {
+		t.Fatalf("after use: %s %d", typ, step)
+	}
+	// A plain value from an older version is sealed at the next start
+	store.db.Exec(`UPDATE users SET totp_last_step = 59932790 WHERE id = ?`, u.ID)
+	store.db.Close()
+	store, _ = OpenStore(path, testSealer(t))
+	if typ, step := readBack(store); typ != "blob" || step != 59932790 {
+		t.Fatalf("after migration: %s %d", typ, step)
+	}
+}
+
+func TestWebSeesSOSFromTheSOSTable(t *testing.T) {
+	srv, store := setup(t)
+	send := func(body string) {
+		req, _ := http.NewRequest("POST", srv.URL+"/pub", strings.NewReader(body))
+		req.SetBasicAuth("bob", "bob-password")
+		resp, err := http.DefaultClient.Do(req)
+		must(t, err)
+		resp.Body.Close()
+	}
+	c := login(t, srv.URL, "alice", "alice-password")
+	bob := func() map[string]any {
+		r := get(t, srv.URL+"/api/0/last", c)
+		defer r.Body.Close()
+		var last []map[string]any
+		json.NewDecoder(r.Body).Decode(&last)
+		for _, l := range last {
+			if l["username"] == "bob" {
+				return l
+			}
+		}
+		t.Fatal("bob missing")
+		return nil
+	}
+	send(`{"_type":"location","lat":1,"lon":1,"tst":10,"sos":true,"sosReason":"fall"}`)
+	if b := bob(); b["sos"] != true || b["sosReason"] != "fall" || b["sosSince"] == nil {
+		t.Fatalf("during SOS: %v", b)
+	}
+	// A later message without the flag doesn't end it; only "sos": false does
+	send(`{"_type":"location","lat":1,"lon":1,"tst":20}`)
+	if b := bob(); b["sos"] != true {
+		t.Fatalf("SOS lost on a plain location: %v", b)
+	}
+	send(`{"_type":"location","lat":1,"lon":1,"tst":30,"sos":false}`)
+	if b := bob(); b["sos"] != nil || b["sosReason"] != nil {
+		t.Fatalf("after all-clear: %v", b)
+	}
+	// A stale flag in the stored message is ignored when the sos table says clear
+	u, _ := store.UserByName("bob")
+	must(t, store.AddLocation(testSealer(t), u, "phone", 40, []byte(`{"_type":"location","lat":1,"lon":1,"tst":40,"sos":true}`)))
+	if b := bob(); b["sos"] != nil {
+		t.Fatalf("stale flag shown: %v", b)
+	}
+}
