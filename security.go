@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -121,10 +122,88 @@ func clientIP(r *http.Request) string {
 	}
 	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || trustForwarded) {
 		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-			return strings.TrimSpace(strings.Split(fwd, ",")[0])
+			// The last entry is the one our proxy added; earlier ones come from the client and can be faked
+			parts := strings.Split(fwd, ",")
+			return strings.TrimSpace(parts[len(parts)-1])
 		}
 	}
 	return host
+}
+
+// ---- web allow-list ----
+
+// parseNets reads "192.168.0.0/24, 10.8.0.5" (networks or single addresses) for -web-allow.
+func parseNets(list string) ([]*net.IPNet, error) {
+	var nets []*net.IPNet
+	for _, item := range strings.Split(list, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		if !strings.Contains(item, "/") {
+			ip := net.ParseIP(item)
+			if ip == nil {
+				return nil, fmt.Errorf("%q is not an IP address or network", item)
+			}
+			bits := 32
+			if ip.To4() == nil {
+				bits = 128
+			}
+			item = fmt.Sprintf("%s/%d", item, bits)
+		}
+		_, n, err := net.ParseCIDR(item)
+		if err != nil {
+			return nil, fmt.Errorf("%q is not an IP address or network", item)
+		}
+		nets = append(nets, n)
+	}
+	return nets, nil
+}
+
+// phoneRequest: what the apps call. Phones move between networks, so these stay reachable from
+// anywhere; each one checks the phone's app password itself. Basic auth only counts on the
+// phone routes, so adding the header doesn't open the web app or its sign-in.
+func phoneRequest(r *http.Request) bool {
+	p := r.URL.Path
+	if p == "/pub" || p == "/healthz" {
+		return true
+	}
+	if _, _, ok := r.BasicAuth(); !ok {
+		return false
+	}
+	switch {
+	case r.Method == "GET" && p == "/api/sos/stream",
+		p == "/api/groups",
+		r.Method == "POST" && p == "/api/invites",
+		r.Method == "POST" && strings.HasPrefix(p, "/api/groups/") && strings.HasSuffix(p, "/leave"),
+		r.Method == "POST" && strings.HasPrefix(p, "/api/invites/") && strings.HasSuffix(p, "/join"):
+		return true
+	}
+	return false
+}
+
+// webGate: with -web-allow, the web app and its API answer only to those networks.
+func webGate(next http.Handler, allow []*net.IPNet) http.Handler {
+	if len(allow) == 0 {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !phoneRequest(r) {
+			ip := net.ParseIP(clientIP(r))
+			ok := false
+			for _, n := range allow {
+				if ip != nil && n.Contains(ip) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				http.Error(w, "Trailkeep's web app isn't available from this network.", http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // trustForwarded: -behind-proxy, for a reverse proxy in another container (not on loopback)

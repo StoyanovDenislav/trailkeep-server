@@ -114,6 +114,7 @@ All people, places and trails below are fictional demo data.
 | Admin | – | Admin accounts are separate. They manage people and groups, are never tracked, and can't see the map. A password an admin sets must be replaced by its owner at their first web sign-in. |
 | Sessions | – | Random tokens stored only as hashes. Cookies are HttpOnly and SameSite=Lax, and Secure when you serve over HTTPS. HSTS is sent with HTTPS. |
 | Invites | – | One-time codes, stored only as hashes, which expire. Single use is enforced in a database transaction. |
+| Web access | – | Optional allow-list (`TRAILKEEP_WEB_ALLOW`): the web app, its sign-in and the admin panel answer only to your home network or VPN, while phones keep working from anywhere. |
 | Input | – | Positions are checked on arrival (latitude, longitude, time), and request sizes are limited. |
 | Outside services | – | No Google services. Push alerts go through your own ntfy server. The phone and the server make no other outside calls. |
 
@@ -213,6 +214,11 @@ docker compose pull && docker compose up -d
 Your data stays in the volumes. Trailkeep updates its database by itself on start.
 
 **Already using a reverse proxy** (Caddy, nginx, Traefik)? Leave `TRAILKEEP_DOMAIN` empty and set `TRAILKEEP_BEHIND_PROXY=1` and `TRAILKEEP_PUBLIC_URL=https://…`. Then point the proxy at the container's port 80.
+
+**Web app only from home or your VPN:** set `TRAILKEEP_WEB_ALLOW=192.168.0.0/24, 10.8.0.0/24` (your own networks). Everyone else gets "not available from this network" for the web app, the sign-in and the admin panel. Phones keep working from anywhere: they need to send locations and get SOS alerts on mobile data, and each of their requests is checked against the phone's own app password. Things to know:
+- New people open their invite link from an allowed network (at your home, or on the VPN), because the invite page is part of the web app.
+- Behind a proxy, set `TRAILKEEP_BEHIND_PROXY=1` so Trailkeep sees the visitor's address and not the proxy's.
+- Opening your public address from home may arrive from your router's address or your public IP, depending on the router. If you're refused at home, look up which address your 403 came from in your proxy's access log (for nginx, `/var/log/nginx/access.log`) and add it.
 
 **Without a domain**, for example to try it on your home network: leave `TRAILKEEP_DOMAIN` empty and open `http://<server-ip>`. It runs without HTTPS then, so don't expose it to the internet like that.
 

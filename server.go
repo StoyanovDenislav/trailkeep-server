@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -27,6 +28,7 @@ type Server struct {
 	setup         setupState
 	testSOS       testSOS
 	sosStreams    sosStreams
+	webAllow      []*net.IPNet // -web-allow: networks that may use the web app (empty: everyone)
 }
 
 const sessionCookie = "tk_session"
@@ -67,7 +69,7 @@ func (s *Server) Routes() http.Handler {
 	if s.webDir != "" {
 		mux.HandleFunc("GET /", s.handleWeb)
 	}
-	return securityHeaders(sameOrigin(mux, s.publicURL))
+	return securityHeaders(webGate(sameOrigin(mux, s.publicURL), s.webAllow))
 }
 
 // ---- phones ----

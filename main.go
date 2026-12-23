@@ -78,6 +78,7 @@ func serve(args []string) {
 	acmeEmail := fs.String("acme-email", "", "optional email for Let's Encrypt expiry notices (with -domain)")
 	backupDir := fs.String("backup-dir", "", "daily database backups go here (empty: a backups folder next to the database; \"off\" disables)")
 	backupsKeep := fs.Int("backups-keep", 14, "how many daily backups to keep")
+	webAllow := fs.String("web-allow", "", "only these networks may use the web app, e.g. \"192.168.0.0/24, 10.8.0.0/24\" (empty: everyone). Phones keep working from anywhere")
 	behindProxy := fs.Bool("behind-proxy", false, "a reverse proxy does HTTPS: trust its X-Forwarded-For and mark cookies Secure")
 	fs.Parse(args)
 	if err := envFlags(fs, "TRAILKEEP_"); err != nil {
@@ -109,6 +110,12 @@ func serve(args []string) {
 		publicURL:     *publicURL,
 		skip2FA:       *skip2FA,
 		alerter:       &Alerter{ntfyURL: *ntfyURL, ntfyToken: *ntfyToken, webURL: *publicURL, client: &http.Client{Timeout: 10 * time.Second}},
+	}
+	if s.webAllow, err = parseNets(*webAllow); err != nil {
+		log.Fatalf("-web-allow: %v", err)
+	}
+	if len(s.webAllow) > 0 {
+		log.Printf("web app limited to %s; phones work from anywhere", *webAllow)
 	}
 	if *skip2FA {
 		log.Print("WARNING: two-step sign-in is OFF (-insecure-skip-2fa). Local testing only.")
