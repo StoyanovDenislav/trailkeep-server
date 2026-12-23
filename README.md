@@ -13,7 +13,7 @@ Trailkeep is a self-hosted way for family and friends to see where each other ar
 | Android app | `trailkeep-android` | [owntracks/android](https://github.com/owntracks/android), `oss` flavour (no Google Play Services) |
 | Web app | `trailkeep-frontend` | [owntracks/frontend](https://github.com/owntracks/frontend), largely rewritten |
 
-An iOS version, based on [owntracks/ios](https://github.com/owntracks/ios), is planned but not started.
+There is no iOS app and none is being worked on, because there is no funding for Apple's paid developer account. See [iPhone (iOS)](#iphone-ios) below.
 
 ## Screenshots
 
@@ -171,6 +171,14 @@ Trailkeep is provided as is, without warranty of any kind. It is not medically o
 
 - **The Trailkeep Android app with a stock OwnTracks recorder** works. The Trailkeep-only extras (groups, invites, QR join) hide themselves.
 - **Stock OwnTracks apps with the Trailkeep server** work over HTTP. Use the phone's app password; `compat_test.go` checks this with real OwnTracks messages.
+
+## iPhone (iOS)
+
+There is no Trailkeep app for iPhone, and none is being worked on. Publishing on the App Store needs Apple's paid developer account (about €99 or $99 a year), and Trailkeep is a free project with no funding. If that changes, an iOS version can be looked at again.
+
+Until then, there are two ways forward:
+- **The official OwnTracks app for iOS** speaks the same protocol, so it can probably be used with a Trailkeep server: the person shows up on the map and sees the others in their groups. Trailkeep's own features (sending an SOS, fall and crash detection, groups in the app) aren't available that way. SOS alerts from others can arrive through the ntfy app. This hasn't been tested yet.
+- **Contributing back to OwnTracks.** If the OwnTracks team is interested, I'm happy to offer everything Trailkeep adds to the OwnTracks project, so its features could reach their apps, including the one on iOS.
 
 ## Running your own server (Docker)
 
