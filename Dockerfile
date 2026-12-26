@@ -13,7 +13,8 @@ ARG FRONTEND_REF
 ADD https://github.com/StoyanovDenislav/trailkeep-frontend.git#${FRONTEND_REF} /
 
 # --- build the web app ---
-FROM node:22-alpine AS web
+# plain JS/CSS output: build once natively, not under arm64 emulation (npm ci hung there for 6 h)
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web
 WORKDIR /src
 COPY --from=frontend-src package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund

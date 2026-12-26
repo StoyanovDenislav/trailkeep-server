@@ -22,6 +22,7 @@ jobs:
       - run: go vet ./... && go test ./...
 
   image:
+    timeout-minutes: 45 # a hung emulated step otherwise burns 6 h
     needs: test
     runs-on: ubuntu-latest
     steps:
