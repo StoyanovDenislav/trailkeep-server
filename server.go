@@ -157,6 +157,7 @@ func (s *Server) handlePub(w http.ResponseWriter, r *http.Request) {
 	}
 	out := friendsPayload(last, toSet(circle))
 	s.markTestSOS(out, user.Username)
+	w.Header().Set("X-Trailkeep-Circle", "full") // the app drops anyone not in this list; never on the error path above
 	writeJSON(w, out)
 }
 
