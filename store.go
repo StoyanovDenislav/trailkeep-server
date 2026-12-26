@@ -76,7 +76,8 @@ CREATE TABLE IF NOT EXISTS app_passwords (
   password_hash TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   last_used_at INTEGER,
-  device TEXT -- the device name this phone last published as, so revoking it can take it off the map
+  device TEXT, -- the device name this phone last published as, so revoking it can take it off the map
+  silence_alerted INTEGER NOT NULL DEFAULT 0 -- 1 once the owner was told this phone went quiet
 );
 CREATE TABLE IF NOT EXISTS sos (
   user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -134,10 +135,12 @@ func OpenStore(path string, sealer *Sealer) (*Store, error) {
 			return nil, err
 		}
 	}
-	db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('app_passwords') WHERE name = 'device'`).Scan(&n)
-	if n == 0 {
-		if _, err := db.Exec(`ALTER TABLE app_passwords ADD COLUMN device TEXT`); err != nil {
-			return nil, err
+	for _, col := range []string{"device TEXT", "silence_alerted INTEGER NOT NULL DEFAULT 0"} {
+		db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('app_passwords') WHERE name = ?`, strings.Fields(col)[0]).Scan(&n)
+		if n == 0 {
+			if _, err := db.Exec(`ALTER TABLE app_passwords ADD COLUMN ` + col); err != nil {
+				return nil, err
+			}
 		}
 	}
 	s := &Store{db: db, sealer: sealer}
@@ -1122,7 +1125,7 @@ func (s *Store) CheckAppPassword(username, password string) (*User, error) {
 	}
 	for _, c := range cands {
 		if bcrypt.CompareHashAndPassword([]byte(c.hash), []byte(password)) == nil {
-			s.db.Exec(`UPDATE app_passwords SET last_used_at = ? WHERE id = ?`, time.Now().Unix(), c.id)
+			s.db.Exec(`UPDATE app_passwords SET last_used_at = ?, silence_alerted = 0 WHERE id = ?`, time.Now().Unix(), c.id)
 			u := c.u
 			u.AppPassword = c.id
 			return &u, nil
@@ -1150,6 +1153,47 @@ func (s *Store) AppPasswords(userID int64) ([]AppPassword, error) {
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+type SilentPhone struct {
+	ID, UserID int64
+	Label      string
+	LastUsedAt int64
+}
+
+// SilentPhones: phones that have reported before but not since `before`, and whose owner wasn't told
+// yet. Phones whose last message says Paused (m = -1) are quiet on purpose and left out.
+func (s *Store) SilentPhones(sealer *Sealer, before int64) ([]SilentPhone, error) {
+	rows, err := s.db.Query(`SELECT a.id, a.user_id, a.label, a.last_used_at, u.username, COALESCE(a.device, ''), l.data
+		FROM app_passwords a JOIN users u ON u.id = a.user_id
+		LEFT JOIN last_locations l ON l.user_id = a.user_id AND l.device = a.device
+		WHERE a.last_used_at < ? AND a.silence_alerted = 0 AND u.is_admin = 0`, before)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SilentPhone
+	for rows.Next() {
+		var p SilentPhone
+		var username, device string
+		var last []byte
+		if err := rows.Scan(&p.ID, &p.UserID, &p.Label, &p.LastUsedAt, &username, &device, &last); err != nil {
+			return nil, err
+		}
+		if last != nil {
+			if loc, err := openLocation(sealer, username, device, last); err == nil && num(loc["m"]) == -1 {
+				continue
+			}
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// MarkSilenceAlerted: told once per silence; the phone's next sign-in clears it.
+func (s *Store) MarkSilenceAlerted(id int64) error {
+	_, err := s.db.Exec(`UPDATE app_passwords SET silence_alerted = 1 WHERE id = ?`, id)
+	return err
 }
 
 // NoteDevice remembers which device name an app password publishes as.

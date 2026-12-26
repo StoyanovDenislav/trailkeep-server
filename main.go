@@ -79,6 +79,7 @@ func serve(args []string) {
 	backupDir := fs.String("backup-dir", "", "daily database backups go here (empty: a backups folder next to the database; \"off\" disables)")
 	backupsKeep := fs.Int("backups-keep", 14, "how many daily backups to keep")
 	webAllow := fs.String("web-allow", "", "only these networks may use the web app, e.g. \"192.168.0.0/24, 10.8.0.0/24\" (empty: everyone). Phones keep working from anywhere")
+	silenceAlert := fs.Duration("silence-alert", 3*time.Hour, "tell people when one of their phones hasn't reported for this long (0 disables; needs -ntfy-url)")
 	behindProxy := fs.Bool("behind-proxy", false, "a reverse proxy does HTTPS: trust its X-Forwarded-For and mark cookies Secure")
 	fs.Parse(args)
 	if err := envFlags(fs, "TRAILKEEP_"); err != nil {
@@ -134,6 +135,9 @@ func serve(args []string) {
 			dir = filepath.Join(filepath.Dir(*dbPath), "backups")
 		}
 		go runBackups(store, dir, *backupsKeep)
+	}
+	if *silenceAlert > 0 && *ntfyURL != "" {
+		go s.watchSilence(*silenceAlert)
 	}
 	handler := s.Routes()
 	if useTLS || *domain != "" {

@@ -100,3 +100,34 @@ func (s *Server) handleAlertTopic(w http.ResponseWriter, r *http.Request, user *
 	}
 	writeJSON(w, map[string]any{"ntfyServer": server, "topic": topic, "enabled": server != ""})
 }
+
+// watchSilence tells people, through their own ntfy topic, when one of their phones stops reporting:
+// a phone whose app was killed (battery saving, an OS update) can't warn anyone itself.
+func (s *Server) watchSilence(after time.Duration) {
+	for {
+		s.alertSilentPhones(time.Now(), after)
+		time.Sleep(10 * time.Minute)
+	}
+}
+
+func (s *Server) alertSilentPhones(now time.Time, after time.Duration) {
+	phones, err := s.store.SilentPhones(s.sealer, now.Add(-after).Unix())
+	if err != nil {
+		log.Printf("silence: %v", err)
+		return
+	}
+	for _, p := range phones {
+		topic, err := s.store.AlertTopic(p.UserID)
+		if err != nil {
+			log.Printf("silence: topic: %v", err)
+			continue
+		}
+		if err := s.store.MarkSilenceAlerted(p.ID); err != nil {
+			log.Printf("silence: %v", err)
+			continue
+		}
+		hours := int(now.Sub(time.Unix(p.LastUsedAt, 0)).Hours())
+		s.alerter.push([]string{topic}, "Trailkeep stopped reporting",
+			fmt.Sprintf("Trailkeep on %s hasn't reported for %d hours. Open the app on it, and check that battery saving isn't stopping it.", p.Label, hours), "high")
+	}
+}

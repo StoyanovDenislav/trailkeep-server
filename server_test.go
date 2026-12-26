@@ -976,3 +976,40 @@ func TestRevokingAPhoneTakesItOffTheMap(t *testing.T) {
 		t.Fatalf("after revoking Pixel: %v", d)
 	}
 }
+
+func TestSilentPhonesAlertOncePerSilence(t *testing.T) {
+	got := make(chan *http.Request, 10)
+	ntfy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { got <- r.Clone(r.Context()) }))
+	defer ntfy.Close()
+	srv, store := setup(t)
+	s := &Server{store: store, sealer: store.sealer, alerter: &Alerter{ntfyURL: ntfy.URL, client: http.DefaultClient}}
+	pub(t, srv.URL, "alice", "alice-password", "") // alice's phone reports now; bob's and carol's never did
+
+	s.alertSilentPhones(time.Now(), time.Hour) // reported just now: nothing
+	s.alertSilentPhones(time.Now().Add(2*time.Hour), time.Hour)
+	s.alertSilentPhones(time.Now().Add(3*time.Hour), time.Hour) // already told
+	if len(got) != 1 {
+		t.Fatalf("want 1 alert, got %d", len(got))
+	}
+	r := <-got
+	if topic, _ := store.AlertTopic(1); r.URL.Path != "/"+topic || r.Header.Get("Title") != "Trailkeep stopped reporting" {
+		t.Fatalf("alert went to %s (%q)", r.URL.Path, r.Header.Get("Title"))
+	}
+	pub(t, srv.URL, "alice", "alice-password", "") // back: the next silence alerts again
+	s.alertSilentPhones(time.Now().Add(2*time.Hour), time.Hour)
+	if len(got) != 1 {
+		t.Fatalf("after reporting again: want a new alert, got %d", len(got))
+	}
+	<-got
+	// Paused on purpose (m = -1): no alert
+	req, _ := http.NewRequest("POST", srv.URL+"/pub", strings.NewReader(`{"_type":"location","lat":1,"lon":1,"tst":5,"m":-1}`))
+	req.SetBasicAuth("alice", "alice-password")
+	req.Header.Set("X-Limit-D", "phone")
+	resp, err := http.DefaultClient.Do(req)
+	must(t, err)
+	resp.Body.Close()
+	s.alertSilentPhones(time.Now().Add(5*time.Hour), time.Hour)
+	if len(got) != 0 {
+		t.Fatalf("paused phone was alerted")
+	}
+}
