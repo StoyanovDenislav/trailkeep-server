@@ -75,7 +75,8 @@ CREATE TABLE IF NOT EXISTS app_passwords (
   label TEXT NOT NULL,
   password_hash TEXT NOT NULL,
   created_at INTEGER NOT NULL,
-  last_used_at INTEGER
+  last_used_at INTEGER,
+  device TEXT -- the device name this phone last published as, so revoking it can take it off the map
 );
 CREATE TABLE IF NOT EXISTS sos (
   user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -95,6 +96,7 @@ type User struct {
 	DisplayName string `json:"name"`
 	IsAdmin     bool   `json:"admin"`
 	MustChange  bool   `json:"-"` // the admin set the password: choose your own at the next web sign-in
+	AppPassword int64  `json:"-"` // id of the app password used to sign in (phones only)
 }
 
 var (
@@ -129,6 +131,12 @@ func OpenStore(path string, sealer *Sealer) (*Store, error) {
 	db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('groups') WHERE name = 'name_sealed'`).Scan(&n)
 	if n == 0 {
 		if _, err := db.Exec(`ALTER TABLE groups ADD COLUMN name_sealed BLOB`); err != nil {
+			return nil, err
+		}
+	}
+	db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('app_passwords') WHERE name = 'device'`).Scan(&n)
+	if n == 0 {
+		if _, err := db.Exec(`ALTER TABLE app_passwords ADD COLUMN device TEXT`); err != nil {
 			return nil, err
 		}
 	}
@@ -1116,6 +1124,7 @@ func (s *Store) CheckAppPassword(username, password string) (*User, error) {
 		if bcrypt.CompareHashAndPassword([]byte(c.hash), []byte(password)) == nil {
 			s.db.Exec(`UPDATE app_passwords SET last_used_at = ? WHERE id = ?`, time.Now().Unix(), c.id)
 			u := c.u
+			u.AppPassword = c.id
 			return &u, nil
 		}
 	}
@@ -1143,15 +1152,40 @@ func (s *Store) AppPasswords(userID int64) ([]AppPassword, error) {
 	return out, rows.Err()
 }
 
+// NoteDevice remembers which device name an app password publishes as.
+func (s *Store) NoteDevice(appPassword int64, device string) error {
+	_, err := s.db.Exec(`UPDATE app_passwords SET device = ? WHERE id = ? AND device IS NOT ?`, device, appPassword, device)
+	return err
+}
+
+// DeleteAppPassword revokes a phone and takes its device off the map (its history stays), unless
+// another of the person's phones publishes under the same device name.
 func (s *Store) DeleteAppPassword(userID, id int64) error {
-	res, err := s.db.Exec(`DELETE FROM app_passwords WHERE id = ? AND user_id = ?`, id, userID)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	defer tx.Rollback()
+	var label string
+	var device sql.NullString
+	err = tx.QueryRow(`SELECT label, device FROM app_passwords WHERE id = ? AND user_id = ?`, id, userID).Scan(&label, &device)
+	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	if !device.Valid { // not published since this was added: the name it was set up with
+		device.String = deviceIDFor(label, id)
+	}
+	if _, err := tx.Exec(`DELETE FROM app_passwords WHERE id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM last_locations WHERE user_id = ? AND device = ?
+		AND NOT EXISTS (SELECT 1 FROM app_passwords WHERE user_id = ? AND device = ?)`, userID, device.String, userID, device.String); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) UserByName(username string) (*User, error) {

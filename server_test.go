@@ -941,3 +941,38 @@ func TestWebSeesSOSFromTheSOSTable(t *testing.T) {
 		t.Fatalf("stale flag shown: %v", b)
 	}
 }
+
+func TestRevokingAPhoneTakesItOffTheMap(t *testing.T) {
+	srv, store := setup(t)
+	alice, _ := store.UserByName("alice")
+	_, err := store.AddAppPassword(alice, "Pixel", "pixel-pw")
+	must(t, err)
+	for dev, pw := range map[string]string{"phone": "alice-password", "pixel": "pixel-pw"} {
+		req, _ := http.NewRequest("POST", srv.URL+"/pub", strings.NewReader(`{"_type":"location","lat":1,"lon":1,"tst":1}`))
+		req.SetBasicAuth("alice", pw)
+		req.Header.Set("X-Limit-D", dev)
+		resp, err := http.DefaultClient.Do(req)
+		must(t, err)
+		resp.Body.Close()
+	}
+	devices := func() (out []string) {
+		locs, err := store.LastLocations(store.sealer, []string{"alice"})
+		must(t, err)
+		for _, l := range locs {
+			out = append(out, l["device"].(string))
+		}
+		return
+	}
+	if d := devices(); len(d) != 2 {
+		t.Fatalf("before: %v", d)
+	}
+	phones, _ := store.AppPasswords(alice.ID)
+	for _, p := range phones {
+		if p.Label == "Pixel" {
+			must(t, store.DeleteAppPassword(alice.ID, p.ID))
+		}
+	}
+	if d := devices(); len(d) != 1 || d[0] != "phone" {
+		t.Fatalf("after revoking Pixel: %v", d)
+	}
+}

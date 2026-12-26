@@ -112,6 +112,9 @@ func (s *Server) handlePub(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Admin accounts manage the server and are not shared on the map. Use a personal account on phones.", http.StatusForbidden)
 		return
 	}
+	if err := s.store.NoteDevice(user.AppPassword, device); err != nil {
+		log.Printf("pub: note device %s/%s: %v", user.Username, device, err)
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
 		http.Error(w, "Could not read the request.", http.StatusBadRequest)
