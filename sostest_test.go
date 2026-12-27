@@ -113,3 +113,58 @@ func TestAdminSendsATestSOS(t *testing.T) {
 		t.Fatal("everyone did not include carol")
 	}
 }
+
+func TestPhonesConfirmATestSOS(t *testing.T) {
+	srv, store := setup(t)
+	ac := login(t, srv.URL, "admin", "admin")
+	groups, _ := store.AllGroups()
+	req, _ := http.NewRequest("POST", srv.URL+"/api/admin/test-sos", strings.NewReader(fmt.Sprintf(`{"groupId":%d}`, groups[0].ID)))
+	req.AddCookie(ac)
+	resp, err := http.DefaultClient.Do(req)
+	must(t, err)
+	resp.Body.Close()
+	_, out := pub(t, srv.URL, "alice", "alice-password", "")
+	var id any
+	for _, m := range out {
+		if m["sosTest"] != nil {
+			id = int64(m["sosTest"].(float64))
+		}
+	}
+	ack := func(user string, id any) int {
+		req, _ := http.NewRequest("POST", srv.URL+"/api/sos/test-ack", strings.NewReader(fmt.Sprintf(`{"id":%v,"device":"pixel"}`, id)))
+		req.SetBasicAuth(user, user+"-password")
+		resp, err := http.DefaultClient.Do(req)
+		must(t, err)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := ack("alice", id); code != 204 {
+		t.Fatalf("alice's receipt: %d", code)
+	}
+	if code := ack("carol", id); code != 404 {
+		t.Fatalf("carol isn't in the test, receipt: %d", code)
+	}
+	if code := ack("bob", 12345); code != 404 {
+		t.Fatalf("receipt for an old test: %d", code)
+	}
+
+	req, _ = http.NewRequest("GET", srv.URL+"/api/admin/test-sos", nil)
+	req.AddCookie(ac)
+	resp, err = http.DefaultClient.Do(req)
+	must(t, err)
+	var status struct {
+		People []struct {
+			Username string
+			Devices  []struct{ Device string }
+		}
+	}
+	json.NewDecoder(resp.Body).Decode(&status)
+	resp.Body.Close()
+	got := map[string]int{}
+	for _, p := range status.People {
+		got[p.Username] = len(p.Devices)
+	}
+	if len(got) != 2 || got["alice"] != 1 || got["bob"] != 0 {
+		t.Fatalf("status: %+v", status)
+	}
+}

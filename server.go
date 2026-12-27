@@ -46,6 +46,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/0/locations", s.withSession(s.handleLocations))
 	mux.HandleFunc("GET /api/events", s.withSession(s.handleEvents))
 	mux.HandleFunc("GET /api/sos/stream", s.withSession(s.handleSOSStream))
+	mux.HandleFunc("POST /api/sos/test-ack", s.withSession(s.handleTestSOSAck))
 	mux.HandleFunc("POST /api/invites", s.withSession(s.handleNewInvite))
 	mux.HandleFunc("GET /api/invites/{code}", s.handleInviteInfo)
 	mux.HandleFunc("POST /api/invites/{code}/accept", s.handleAcceptInvite)

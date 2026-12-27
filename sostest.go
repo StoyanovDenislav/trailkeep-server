@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -26,7 +27,8 @@ var testSOSDuration = 2 * time.Minute // also the rate limit; a variable so test
 type testSOS struct {
 	mu         sync.Mutex
 	sentAt     time.Time
-	recipients map[string]bool // usernames
+	recipients map[string]bool             // usernames
+	received   map[string]map[string]int64 // username -> device -> when its phone confirmed (unix)
 }
 
 // active: the test's id (its send time) if this person is a recipient of a running test.
@@ -117,6 +119,7 @@ func (s *Server) adminTestSOS(w http.ResponseWriter, r *http.Request, admin *Use
 	}
 	s.testSOS.sentAt = time.Now()
 	s.testSOS.recipients = map[string]bool{}
+	s.testSOS.received = map[string]map[string]int64{}
 	for _, name := range usernames {
 		s.testSOS.recipients[name] = true
 	}
@@ -129,6 +132,80 @@ func (s *Server) adminTestSOS(w http.ResponseWriter, r *http.Request, admin *Use
 	go s.alerter.push(topics, "TEST: Trailkeep test alert from your admin",
 		"This is only a test, nobody needs help. If you see this, SOS alerts reach this phone.", "default")
 	writeJSON(w, map[string]any{"recipients": len(usernames)})
+}
+
+// handleTestSOSAck: a phone confirms a test reached it: POST {"id": <the test's sosTest>, "device": "..."}.
+// That proves the phone got it, not that anyone saw it.
+func (s *Server) handleTestSOSAck(w http.ResponseWriter, r *http.Request, user *User) {
+	var in struct {
+		ID     int64
+		Device string
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	if in.Device == "" {
+		in.Device = "phone"
+	}
+	if !validDevice(in.Device) {
+		http.Error(w, "Device names use letters, digits, - and _ (up to 32).", http.StatusBadRequest)
+		return
+	}
+	t := &s.testSOS
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if in.ID != t.sentAt.Unix() || !t.recipients[user.Username] {
+		http.Error(w, "No such test for you.", http.StatusNotFound)
+		return
+	}
+	if t.received[user.Username] == nil {
+		t.received[user.Username] = map[string]int64{}
+	}
+	if _, seen := t.received[user.Username][in.Device]; !seen {
+		t.received[user.Username][in.Device] = time.Now().Unix()
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// adminTestSOSStatus: GET, the last test and which phones confirmed it:
+// {"sentAt": unix|null, "people": [{"username", "name", "devices": [{"device", "at"}]}]}
+func (s *Server) adminTestSOSStatus(w http.ResponseWriter, r *http.Request, _ *User) {
+	users, err := s.store.AllUsers()
+	if err != nil {
+		http.Error(w, "Could not load people.", http.StatusInternalServerError)
+		return
+	}
+	names := map[string]string{}
+	for _, u := range users {
+		names[u.Username] = u.Name
+	}
+	type device struct {
+		Device string `json:"device"`
+		At     int64  `json:"at"`
+	}
+	type person struct {
+		Username string   `json:"username"`
+		Name     string   `json:"name"`
+		Devices  []device `json:"devices"`
+	}
+	t := &s.testSOS
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.sentAt.IsZero() {
+		writeJSON(w, map[string]any{"sentAt": nil, "people": []person{}})
+		return
+	}
+	people := []person{}
+	for u := range t.recipients {
+		p := person{Username: u, Name: names[u], Devices: []device{}}
+		for d, at := range t.received[u] {
+			p.Devices = append(p.Devices, device{d, at})
+		}
+		sort.Slice(p.Devices, func(i, j int) bool { return p.Devices[i].At < p.Devices[j].At })
+		people = append(people, p)
+	}
+	sort.Slice(people, func(i, j int) bool { return strings.ToLower(people[i].Name) < strings.ToLower(people[j].Name) })
+	writeJSON(w, map[string]any{"sentAt": t.sentAt.Unix(), "people": people})
 }
 
 func groupLabel(id *int64) string {

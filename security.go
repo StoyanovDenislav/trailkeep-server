@@ -173,6 +173,7 @@ func phoneRequest(r *http.Request) bool {
 	}
 	switch {
 	case r.Method == "GET" && p == "/api/sos/stream",
+		r.Method == "POST" && p == "/api/sos/test-ack",
 		p == "/api/groups",
 		r.Method == "POST" && p == "/api/invites",
 		r.Method == "POST" && strings.HasPrefix(p, "/api/groups/") && strings.HasSuffix(p, "/leave"),
