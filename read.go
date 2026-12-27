@@ -152,7 +152,7 @@ func (e *Events) Notify(username string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for ch, circle := range e.subs {
-		if circle[username] {
+		if circle[username] || circle["*"] { // "*": every event (SOS streams filter by their current circle)
 			select {
 			case ch <- username:
 			default: // a slow browser misses a ping, not the data: it refetches on the next one

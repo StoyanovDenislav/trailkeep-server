@@ -172,3 +172,20 @@ func TestSOSStream(t *testing.T) {
 		}
 	}
 }
+
+// A group joined after the phone's stream opened (e.g. a wiped server set up again) still delivers SOS.
+func TestSOSStreamFollowsGroupChanges(t *testing.T) {
+	srv, store := setup(t)
+	carol, _ := stream(t, srv.URL, "carol") // carol shares no group with alice yet
+	next(t, carol, "carol")
+	must(t, store.Join("family", "carol"))
+
+	req, _ := http.NewRequest("POST", srv.URL+"/pub", strings.NewReader(`{"_type":"location","lat":1,"lon":1,"tst":10,"sos":true}`))
+	req.SetBasicAuth("alice", "alice-password")
+	resp, err := http.DefaultClient.Do(req)
+	must(t, err)
+	resp.Body.Close()
+	if a := entry(next(t, carol, "carol"), "owntracks/alice/phone"); a == nil || a["sos"] != true {
+		t.Fatalf("carol, who joined after connecting, got no SOS: %v", a)
+	}
+}

@@ -70,10 +70,9 @@ func (s *Server) handleSOSStream(w http.ResponseWriter, r *http.Request, user *U
 		return
 	}
 	defer s.sosStreams.close(user.ID)
-	// shortcut: the circle is read once per connection; a group change applies on the next reconnect (at most ~15 min, the app's watchdog)
-	keys := toSet(circle)
-	keys["test:"+user.Username] = true
-	ch := s.sosStreams.Subscribe(keys)
+	// Every event, checked against the circle as it is now: a group joined after this connection opened
+	// (or a server wiped and set up again) must not hold a friend's SOS back until the next reconnect.
+	ch := s.sosStreams.Subscribe(map[string]bool{"*": true})
 	defer s.sosStreams.Unsubscribe(ch)
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -101,6 +100,19 @@ func (s *Server) handleSOSStream(w http.ResponseWriter, r *http.Request, user *U
 		case who := <-ch:
 			if who == user.Username {
 				continue // our own SOS: never sent back
+			}
+			if strings.HasPrefix(who, "test:") {
+				if who != "test:"+user.Username {
+					continue // a test for someone else
+				}
+			} else {
+				if circle, err = s.store.Circle(user.ID); err != nil {
+					log.Printf("sos stream: circle of %s: %v", user.Username, err)
+					continue
+				}
+				if !toSet(circle)[who] {
+					continue // not someone we share a group with
+				}
 			}
 			if !send() {
 				return
